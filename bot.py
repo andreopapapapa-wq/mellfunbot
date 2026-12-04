@@ -1,15 +1,16 @@
-"""Игровой Telegram-бот в стиле БФГ.
+"""Игровой Telegram-бот в стиле БФГ (версия 2).
 
-Работы с заданиями, казино (слоты), рулетка, "все или ничего", дуэли, бизнесы,
-ежедневный бонус, переводы и топ игроков.
+Работа с заданиями, слоты, рулетка, «все или ничего», дуэли, бизнесы с карточками,
+промокоды, пособие, ежедневный бонус с серией, переводы, топ, кнопочные меню.
 
-Запуск:  BOT_TOKEN=... python bot.py
+Запуск:  BOT_TOKEN=... python bot.py   (или python main.py)
 """
 import asyncio
 import html
 import logging
 import os
 import random
+import re
 import secrets
 import sqlite3
 import time
@@ -18,47 +19,71 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import BotCommand, CallbackQuery, Message
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 from aiohttp import web
 
 # ───────────────────────── Настройки ─────────────────────────
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
 TOKEN = os.getenv("BOT_TOKEN", "")
 DB_PATH = os.getenv("DB_PATH", "bot.db")
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 # 1 — команды работают и словами ("баланс"), 0 — только через "/"
 PLAIN_COMMANDS = os.getenv("PLAIN_COMMANDS", "1") != "0"
 
 START_BALANCE = 1000
 MIN_BET = 10
 BONUS_COOLDOWN = 24 * 3600
-WORK_COOLDOWN = 20 * 60
+WORK_COOLDOWN = _env_int("WORK_COOLDOWN_MIN", 5) * 60   # пауза между сменами
 TASK_TIME_LIMIT = 60          # секунд на решение задания
+AID_THRESHOLD = 100           # пособие положено, если денег меньше
+AID_AMOUNT = 300
+AID_COOLDOWN = 30 * 60
 ALLIN_MIN_BALANCE = 100
 ALLIN_WIN_CHANCE = 0.48       # выигрыш x2
 DUEL_FEE = 0.05               # комиссия с банка дуэли
 DUEL_TTL = 120                # секунд на принятие вызова
-BIZ_MAX_HOURS = 12            # сколько часов копится доход
 MAX_BIZ_LEVEL = 5
+BIZ_BASE_HOURS = 8            # сколько часов копится доход без менеджера
+BIZ_MANAGER_HOURS = 24        # ... и с менеджером
+MAX_MONEY = 10 ** 12          # защита от переполнения для админ-команд
+BET_PRESETS = [100, 500, 1_000, 5_000, 10_000, 50_000]
 
 # (id, название, мин. уровень, (мин. оплата, макс. оплата))
 JOBS = [
-    ("courier", "🚴 Курьер", 1, (80, 150)),
-    ("cook", "🍳 Повар", 2, (150, 300)),
-    ("programmer", "💻 Программист", 4, (400, 800)),
-    ("trader", "📈 Трейдер", 7, (900, 1800)),
+    ("courier", "🚴 Курьер", 1, (60, 110)),
+    ("cook", "🍳 Повар", 2, (120, 220)),
+    ("programmer", "💻 Программист", 4, (300, 550)),
+    ("trader", "📈 Трейдер", 7, (700, 1300)),
 ]
 
 # (id, название, цена, доход в час на 1 уровне)
 BUSINESSES = [
-    ("kiosk", "🏪 Ларёк", 5_000, 100),
-    ("cafe", "☕ Кафе", 25_000, 550),
-    ("farm", "🌾 Ферма", 100_000, 2_400),
-    ("factory", "🏭 Завод", 500_000, 13_000),
-    ("bank", "🏦 Банк", 2_500_000, 70_000),
+    ("kiosk", "🏪 Ларёк", 5_000, 110),
+    ("cafe", "☕ Кафе", 25_000, 600),
+    ("shop", "🛒 Магазин", 80_000, 2_000),
+    ("farm", "🌾 Ферма", 200_000, 5_200),
+    ("factory", "🏭 Завод", 600_000, 16_500),
+    ("hotel", "🏨 Отель", 1_500_000, 42_000),
+    ("bank", "🏦 Банк", 4_000_000, 115_000),
 ]
 BIZ_BY_ID = {b[0]: b for b in BUSINESSES}
+BIZ_ORDER = {b[0]: i for i, b in enumerate(BUSINESSES)}
 
 RED_NUMBERS = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
 SLOT_SYMBOLS = ["BAR", "🍇", "🍋", "7️⃣"]
@@ -78,17 +103,46 @@ db.executescript(
         xp INTEGER NOT NULL DEFAULT 0,
         last_bonus INTEGER NOT NULL DEFAULT 0,
         last_work INTEGER NOT NULL DEFAULT 0,
-        created INTEGER NOT NULL
+        created INTEGER NOT NULL,
+        streak INTEGER NOT NULL DEFAULT 0,
+        last_aid INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS biz(
         user_id INTEGER NOT NULL,
         biz_id TEXT NOT NULL,
         level INTEGER NOT NULL DEFAULT 1,
         last_collect INTEGER NOT NULL,
+        manager INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(user_id, biz_id)
+    );
+    CREATE TABLE IF NOT EXISTS promos(
+        code TEXT PRIMARY KEY,
+        reward INTEGER NOT NULL,
+        max_uses INTEGER NOT NULL DEFAULT 1,
+        uses INTEGER NOT NULL DEFAULT 0,
+        expires INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS promo_uses(
+        code TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        PRIMARY KEY(code, user_id)
     );
     """
 )
+
+
+def _ensure_column(table: str, column: str, ddl: str) -> None:
+    """Миграция для баз, созданных старой версией бота."""
+    cols = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+_ensure_column("users", "streak", "INTEGER NOT NULL DEFAULT 0")
+_ensure_column("users", "last_aid", "INTEGER NOT NULL DEFAULT 0")
+_ensure_column("biz", "manager", "INTEGER NOT NULL DEFAULT 0")
 db.commit()
 
 
@@ -147,8 +201,18 @@ def level_of(xp: int) -> int:
     return xp // 100 + 1
 
 
+def bar(frac: float, width: int = 10) -> str:
+    frac = min(max(frac, 0.0), 1.0)
+    full = int(round(frac * width))
+    return "▓" * full + "░" * (width - full)
+
+
 def mention(uid: int, name: str) -> str:
     return f'<a href="tg://user?id={uid}">{html.escape(name)}</a>'
+
+
+def chunk(items: list, n: int) -> list:
+    return [items[i:i + n] for i in range(0, len(items), n)]
 
 
 def parse_amount(text: str, balance: int):
@@ -168,11 +232,41 @@ def parse_amount(text: str, balance: int):
     return value if value > 0 else None
 
 
+def kbd(rows: list) -> InlineKeyboardMarkup:
+    """rows: список рядов, ряд — список пар (текст, callback_data)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows
+        ]
+    )
+
+
+def nav_rows(uid: int) -> list:
+    return [
+        [("👤 Профиль", f"nav:{uid}:profile"), ("💼 Работа", f"nav:{uid}:work"), ("🏢 Бизнес", f"nav:{uid}:biz")],
+        [("🎰 Игры", f"nav:{uid}:games"), ("🏆 Топ", f"nav:{uid}:top"), ("🎁 Бонус", f"nav:{uid}:bonus")],
+    ]
+
+
 async def safe_edit(msg: Message, text: str, markup=None) -> None:
     try:
         await msg.edit_text(text, reply_markup=markup)
     except TelegramBadRequest:
         pass
+
+
+async def safe_answer(c: CallbackQuery, text=None, alert: bool = False) -> None:
+    try:
+        await c.answer(text, show_alert=alert)
+    except TelegramBadRequest:
+        pass
+
+
+async def owner_check(c: CallbackQuery, uid: int) -> bool:
+    if c.from_user.id != uid:
+        await safe_answer(c, "Это не ваше меню", True)
+        return False
+    return True
 
 
 async def get_bet(m: Message, args: list, u: sqlite3.Row, usage: str):
@@ -189,9 +283,126 @@ async def get_bet(m: Message, args: list, u: sqlite3.Row, usage: str):
     return bet
 
 
+def broke_hint(uid: int) -> str:
+    if balance_of(uid) < MIN_BET:
+        return "\n\n💸 Вы на нуле! Возьмите пособие /aid или заработайте: /work"
+    return ""
+
+
+# ───────────────────────── Бонус и пособие ─────────────────────────
+
+
+def claim_bonus(u: sqlite3.Row):
+    """→ (получен ли, текст)."""
+    now = int(time.time())
+    left = u["last_bonus"] + BONUS_COOLDOWN - now
+    if left > 0:
+        return False, f"🎁 Бонус уже получен. Следующий через {fmt_time(left)}."
+    cont = u["last_bonus"] and now - u["last_bonus"] <= 2 * BONUS_COOLDOWN
+    streak = u["streak"] + 1 if cont else 1
+    amount = random.randint(300, 700) + (level_of(u["xp"]) - 1) * 50 + (min(streak, 7) - 1) * 100
+    db.execute(
+        "UPDATE users SET balance=balance+?, last_bonus=?, streak=? WHERE id=?",
+        (amount, now, streak, u["id"]),
+    )
+    db.commit()
+    tail = " (максимум серии — 7 дней)" if streak >= 7 else " Заходите каждый день — бонус растёт!"
+    return True, f"🎁 Бонус: +{fmt(amount)} 💰\n🔥 Серия: {streak} дн.{tail}"
+
+
+def claim_aid(u: sqlite3.Row):
+    now = int(time.time())
+    if u["balance"] >= AID_THRESHOLD:
+        return False, f"Пособие положено тем, у кого меньше {AID_THRESHOLD} 💰."
+    left = u["last_aid"] + AID_COOLDOWN - now
+    if left > 0:
+        return False, f"⏳ Следующее пособие через {fmt_time(left)}. А пока можно поработать: /work"
+    db.execute("UPDATE users SET balance=balance+?, last_aid=? WHERE id=?", (AID_AMOUNT, now, u["id"]))
+    db.commit()
+    return True, f"🤝 Пособие: +{AID_AMOUNT} 💰. Вставайте на ноги — /work!"
+
+
+# ───────────────────────── Промокоды ─────────────────────────
+
+PROMO_RE = re.compile(r"[\w-]{3,32}")
+PROMO_MAX_FAILS = 5
+PROMO_FAIL_WINDOW = 600
+promo_fails = {}  # uid -> [timestamps]
+
+
+def promo_blocked(uid: int) -> int:
+    """Сколько секунд осталось до разблокировки (0 — не заблокирован)."""
+    now = time.time()
+    lst = [t for t in promo_fails.get(uid, []) if now - t < PROMO_FAIL_WINDOW]
+    promo_fails[uid] = lst
+    if len(lst) >= PROMO_MAX_FAILS:
+        return int(PROMO_FAIL_WINDOW - (now - lst[0]))
+    return 0
+
+
+def redeem_promo(uid: int, raw: str):
+    """→ (статус, награда). Статусы: ok, invalid, notfound, expired, full, used."""
+    code = raw.strip().upper()
+    if not PROMO_RE.fullmatch(code):
+        return "invalid", 0
+    row = db.execute("SELECT * FROM promos WHERE code=?", (code,)).fetchone()
+    if row is None:
+        return "notfound", 0
+    if row["expires"] and row["expires"] < time.time():
+        return "expired", 0
+    if row["max_uses"] and row["uses"] >= row["max_uses"]:
+        return "full", 0
+    if db.execute("SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", (code, uid)).fetchone():
+        return "used", 0
+    try:
+        db.execute("INSERT INTO promo_uses(code, user_id, ts) VALUES(?,?,?)", (code, uid, int(time.time())))
+        cur = db.execute(
+            "UPDATE promos SET uses=uses+1 WHERE code=? AND (max_uses=0 OR uses<max_uses)", (code,)
+        )
+        if cur.rowcount != 1:
+            db.rollback()
+            return "full", 0
+        db.execute("UPDATE users SET balance=balance+? WHERE id=?", (row["reward"], uid))
+        db.commit()
+    except sqlite3.IntegrityError:
+        db.rollback()
+        return "used", 0
+    return "ok", row["reward"]
+
+
+def create_promo(code: str, reward: int, max_uses: int, hours: float):
+    """→ None при успехе или текст ошибки."""
+    code = code.strip().upper()
+    if not PROMO_RE.fullmatch(code):
+        return "Код: 3–32 символа — буквы, цифры, «_» или «-»."
+    if not 0 < reward <= MAX_MONEY:
+        return "Сумма награды должна быть больше нуля."
+    if max_uses < 0 or max_uses > 10 ** 9:
+        return "Число активаций: от 0 (без лимита) до 1 000 000 000."
+    expires = int(time.time() + hours * 3600) if hours > 0 else 0
+    try:
+        db.execute(
+            "INSERT INTO promos(code, reward, max_uses, uses, expires, created) VALUES(?,?,?,0,?,?)",
+            (code, reward, max_uses, expires, int(time.time())),
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        return f"Промокод {code} уже существует."
+    return None
+
+
 # ───────────────────────── Команды ─────────────────────────
 
 COMMANDS = {}
+MENU_BUTTONS = {
+    "👤 профиль": "balance",
+    "💼 работа": "work",
+    "🏢 бизнесы": "business",
+    "🎰 игры": "games",
+    "🎁 бонус": "bonus",
+    "🏆 топ": "top",
+    "❓ помощь": "help",
+}
 
 
 def command(*names):
@@ -203,65 +414,129 @@ def command(*names):
     return deco
 
 
+def main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💼 Работа")],
+            [KeyboardButton(text="🏢 Бизнесы"), KeyboardButton(text="🎰 Игры")],
+            [KeyboardButton(text="🎁 Бонус"), KeyboardButton(text="🏆 Топ")],
+            [KeyboardButton(text="❓ Помощь")],
+        ],
+        resize_keyboard=True,
+    )
+
+
 HELP = """🎮 <b>Игровой бот</b>
 
 💰 <b>Экономика</b>
 /balance — профиль и баланс
-/bonus — ежедневный бонус
+/bonus — ежедневный бонус (чем длиннее серия, тем больше)
 /work — работа с заданиями
 /business — бизнесы, /collect — собрать доход
+/aid — пособие, если вы на нуле
+/promo [код] — активировать промокод
 /pay [сумма] — перевод (ответом на сообщение)
 /top — богатейшие игроки
 
 🎲 <b>Игры</b>
+/games — меню игр с кнопками
 /casino [ставка] — слоты
 /roulette [ставка] [красное|чёрное|0-36]
 /allin — всё или ничего (шанс 48%, выигрыш x2)
 /duel [ставка] — дуэль (ответом на сообщение соперника)
 
+/menu — кнопки быстрого доступа
+/id — ваш Telegram ID
+
 Ставку можно писать так: 500, 2к, 1.5к, 1кк, все.
 Команды работают и словами: «баланс», «работа», «казино 500»."""
 
+ADMIN_HELP = """
 
-@command("start", "help", "помощь", "команды")
+🛠 <b>Админ</b>
+/promo_add КОД СУММА [АКТИВАЦИЙ=1, 0 — без лимита] [ЧАСОВ]
+/promo_del КОД
+/promo_list
+/give [сумма] — выдать себе или ответом на сообщение"""
+
+
+@command("start")
+async def cmd_start(m: Message, args: list, u: sqlite3.Row):
+    if m.chat.type == "private":
+        await m.reply(HELP + "\n\nКнопки внизу — быстрый доступ 👇", reply_markup=main_keyboard())
+    else:
+        await m.reply(HELP)
+
+
+@command("help", "помощь", "команды")
 async def cmd_help(m: Message, args: list, u: sqlite3.Row):
-    await m.reply(HELP)
+    await m.reply(HELP + (ADMIN_HELP if u["id"] in ADMIN_IDS else ""))
+
+
+@command("menu", "меню")
+async def cmd_menu(m: Message, args: list, u: sqlite3.Row):
+    await m.reply("Меню включено 👇", reply_markup=main_keyboard())
+
+
+@command("id")
+async def cmd_id(m: Message, args: list, u: sqlite3.Row):
+    await m.reply(f"Ваш Telegram ID: <code>{u['id']}</code>")
+
+
+def profile_view(u: sqlite3.Row):
+    uid = u["id"]
+    lvl = level_of(u["xp"])
+    now = int(time.time())
+    rank = db.execute("SELECT COUNT(*)+1 AS r FROM users WHERE balance>?", (u["balance"],)).fetchone()["r"]
+    rows = biz_rows(uid)
+    income = sum(hourly(r) for r in rows)
+    stored = sum(pending_income(r, now) for r in rows)
+    lines = [
+        f"👤 {mention(uid, u['name'])}",
+        f"💰 Баланс: <b>{fmt(u['balance'])}</b>  ·  🏆 место #{rank}",
+        f"⭐ Уровень {lvl}: {bar((u['xp'] % 100) / 100)} {u['xp'] % 100}/100 XP",
+    ]
+    if rows:
+        lines.append(f"🏢 Бизнесов: {len(rows)} · {fmt(income)}/ч · накоплено {fmt(stored)}")
+    if u["streak"]:
+        lines.append(f"🔥 Серия бонусов: {u['streak']} дн.")
+    return "\n".join(lines), kbd(nav_rows(uid))
 
 
 @command("balance", "баланс", "б", "профиль", "profile")
 async def cmd_balance(m: Message, args: list, u: sqlite3.Row):
-    lvl = level_of(u["xp"])
-    await m.reply(
-        f"👤 {mention(u['id'], u['name'])}\n"
-        f"💰 Баланс: <b>{fmt(u['balance'])}</b>\n"
-        f"⭐ Уровень: {lvl} ({u['xp'] % 100}/100 XP)"
-    )
+    text, markup = profile_view(u)
+    await m.reply(text, reply_markup=markup)
 
 
 @command("bonus", "бонус")
 async def cmd_bonus(m: Message, args: list, u: sqlite3.Row):
-    now = int(time.time())
-    left = u["last_bonus"] + BONUS_COOLDOWN - now
-    if left > 0:
-        await m.reply(f"🎁 Бонус уже получен. Следующий через {fmt_time(left)}.")
-        return
-    amount = random.randint(300, 700) + (level_of(u["xp"]) - 1) * 50
-    db.execute(
-        "UPDATE users SET balance=balance+?, last_bonus=? WHERE id=?", (amount, now, u["id"])
-    )
-    db.commit()
-    await m.reply(f"🎁 Ежедневный бонус: <b>+{fmt(amount)}</b> 💰")
+    _, text = claim_bonus(u)
+    await m.reply(text)
 
 
-@command("top", "топ")
-async def cmd_top(m: Message, args: list, u: sqlite3.Row):
+@command("aid", "пособие", "помощь_бедным")
+async def cmd_aid(m: Message, args: list, u: sqlite3.Row):
+    _, text = claim_aid(u)
+    await m.reply(text)
+
+
+def top_view(u: sqlite3.Row):
     rows = db.execute("SELECT id, name, balance FROM users ORDER BY balance DESC LIMIT 10").fetchall()
     medals = ["🥇", "🥈", "🥉"]
     lines = ["🏆 <b>Топ игроков</b>\n"]
     for i, r in enumerate(rows):
         icon = medals[i] if i < 3 else f"{i + 1}."
         lines.append(f"{icon} {html.escape(r['name'])} — {fmt(r['balance'])}")
-    await m.reply("\n".join(lines))
+    rank = db.execute("SELECT COUNT(*)+1 AS r FROM users WHERE balance>?", (u["balance"],)).fetchone()["r"]
+    lines.append(f"\nВаше место: #{rank} · {fmt(u['balance'])}")
+    return "\n".join(lines), kbd(nav_rows(u["id"]))
+
+
+@command("top", "топ")
+async def cmd_top(m: Message, args: list, u: sqlite3.Row):
+    text, markup = top_view(u)
+    await m.reply(text, reply_markup=markup)
 
 
 @command("pay", "перевод", "передать")
@@ -287,12 +562,104 @@ async def cmd_give(m: Message, args: list, u: sqlite3.Row):
     if u["id"] not in ADMIN_IDS or not args:
         return
     amount = parse_amount(args[0], 0)
-    if amount is None:
+    if amount is None or amount > MAX_MONEY:
         return
     target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
     t = get_user(target.id, target.full_name)
     change_balance(t["id"], amount)
     await m.reply(f"✅ Выдано {fmt(amount)} игроку {mention(t['id'], t['name'])}")
+
+
+# ── промокоды: игрок ──
+
+
+@command("promo", "промо", "промокод")
+async def cmd_promo(m: Message, args: list, u: sqlite3.Row):
+    if not args:
+        await m.reply("Использование: /promo [код]")
+        return
+    wait = promo_blocked(u["id"])
+    if wait:
+        await m.reply(f"🚫 Слишком много неверных попыток. Подождите {fmt_time(wait)}.")
+        return
+    status, reward = redeem_promo(u["id"], args[0])
+    if status == "ok":
+        await m.reply(f"🎟 Промокод активирован! <b>+{fmt(reward)}</b> 💰")
+        return
+    if status in ("invalid", "notfound"):
+        promo_fails.setdefault(u["id"], []).append(time.time())
+    texts = {
+        "invalid": "❌ Неверный формат кода.",
+        "notfound": "❌ Такого промокода нет.",
+        "expired": "⌛ Срок действия промокода истёк.",
+        "full": "😕 Промокод уже использовали максимальное число раз.",
+        "used": "Вы уже активировали этот промокод.",
+    }
+    await m.reply(texts[status])
+
+
+# ── промокоды: админ ──
+
+
+@command("promo_add", "промо_добавить")
+async def cmd_promo_add(m: Message, args: list, u: sqlite3.Row):
+    if u["id"] not in ADMIN_IDS:
+        return
+    usage = "Использование: /promo_add КОД СУММА [АКТИВАЦИЙ=1, 0 — без лимита] [ЧАСОВ действия]"
+    if len(args) < 2:
+        await m.reply(usage)
+        return
+    reward = parse_amount(args[1], 0)
+    try:
+        max_uses = int(args[2]) if len(args) > 2 else 1
+        hours = float(args[3].replace(",", ".")) if len(args) > 3 else 0.0
+    except ValueError:
+        await m.reply(usage)
+        return
+    if reward is None:
+        await m.reply(usage)
+        return
+    err = create_promo(args[0], reward, max_uses, hours)
+    if err:
+        await m.reply(f"❌ {html.escape(err)}")
+        return
+    lim = "без лимита" if max_uses == 0 else f"{max_uses} акт."
+    exp = f", действует {hours:g} ч" if hours > 0 else ", без срока"
+    await m.reply(f"✅ Промокод <code>{html.escape(args[0].upper())}</code>: {fmt(reward)} 💰, {lim}{exp}")
+
+
+@command("promo_del", "промо_удалить")
+async def cmd_promo_del(m: Message, args: list, u: sqlite3.Row):
+    if u["id"] not in ADMIN_IDS:
+        return
+    if not args:
+        await m.reply("Использование: /promo_del КОД")
+        return
+    code = args[0].strip().upper()
+    cur = db.execute("DELETE FROM promos WHERE code=?", (code,))
+    db.execute("DELETE FROM promo_uses WHERE code=?", (code,))
+    db.commit()
+    await m.reply("🗑 Удалён." if cur.rowcount else "Такого кода нет.")
+
+
+@command("promo_list", "промо_список")
+async def cmd_promo_list(m: Message, args: list, u: sqlite3.Row):
+    if u["id"] not in ADMIN_IDS:
+        return
+    rows = db.execute("SELECT * FROM promos ORDER BY created DESC LIMIT 30").fetchall()
+    if not rows:
+        await m.reply("Промокодов пока нет. Создать: /promo_add КОД СУММА")
+        return
+    now = time.time()
+    lines = ["🎟 <b>Промокоды</b>\n"]
+    for r in rows:
+        used = f"{r['uses']}/{r['max_uses']}" if r["max_uses"] else f"{r['uses']}/∞"
+        if r["expires"]:
+            exp = "истёк" if r["expires"] < now else f"ещё {fmt_time(r['expires'] - now)}"
+        else:
+            exp = "без срока"
+        lines.append(f"<code>{html.escape(r['code'])}</code> — {fmt(r['reward'])} · {used} · {exp}")
+    await m.reply("\n".join(lines))
 
 
 # ───────────────────────── Работа ─────────────────────────
@@ -322,42 +689,62 @@ def make_task(job_idx: int):
 tasks = {}  # uid -> {"job": idx, "answer": int, "opts": list, "ts": float}
 
 
-def work_menu(u: sqlite3.Row):
+def work_view(u: sqlite3.Row):
+    uid = u["id"]
     lvl = level_of(u["xp"])
     left = u["last_work"] + WORK_COOLDOWN - int(time.time())
     if left > 0:
-        return f"⏳ Вы устали. Следующая смена через {fmt_time(left)}.", None
+        return f"⏳ Вы устали. Следующая смена через {fmt_time(left)}.", kbd(nav_rows(uid))
     lines = [f"💼 <b>Выберите работу</b> (ваш уровень: {lvl})\n"]
-    kb = InlineKeyboardBuilder()
+    rows = []
     for idx, (_, title, min_lvl, (lo, hi)) in enumerate(JOBS):
         if lvl >= min_lvl:
             lines.append(f"{title} — {fmt(lo)}–{fmt(hi)}")
-            kb.button(text=f"{title} · {fmt(lo)}–{fmt(hi)}", callback_data=f"work:{u['id']}:{idx}")
+            rows.append([(f"{title} · {fmt(lo)}–{fmt(hi)}", f"work:{uid}:{idx}")])
         else:
             lines.append(f"🔒 {title} — с {min_lvl} уровня")
-    kb.adjust(1)
-    lines.append("\nЗа каждую смену нужно решить задание. Верный ответ — оплата и опыт.")
-    return "\n".join(lines), kb.as_markup()
+    lines.append("\nЗа смену нужно решить задание. Верный ответ — оплата и опыт.")
+    return "\n".join(lines), kbd(rows + nav_rows(uid))
 
 
 @command("work", "работа", "работать", "работы")
 async def cmd_work(m: Message, args: list, u: sqlite3.Row):
-    text, markup = work_menu(u)
+    text, markup = work_view(u)
     await m.reply(text, reply_markup=markup)
 
 
-# ───────────────────────── Казино ─────────────────────────
+# ───────────────────────── Игры: меню ─────────────────────────
 
 
-@command("casino", "казино", "слоты", "slots")
-async def cmd_casino(m: Message, args: list, u: sqlite3.Row):
-    bet = await get_bet(m, args, u, "Использование: /casino [ставка]")
-    if bet is None:
+def games_view(u: sqlite3.Row):
+    uid = u["id"]
+    text = (
+        f"🎮 <b>Игры</b>\n💰 Баланс: <b>{fmt(u['balance'])}</b>\n\n"
+        "🎰 Слоты — три семёрки x20\n🎡 Рулетка — красное/чёрное x2, зеро x36\n"
+        f"💥 Все или ничего — шанс {int(ALLIN_WIN_CHANCE * 100)}%, выигрыш x2\n"
+        "⚔️ Дуэль — на ставку против другого игрока"
+    )
+    rows = [
+        [("🎰 Слоты", f"g:{uid}:slots"), ("🎡 Рулетка", f"g:{uid}:roul")],
+        [("💥 Все или ничего", f"g:{uid}:allin"), ("⚔️ Дуэль", f"g:{uid}:duel")],
+    ]
+    return text, kbd(rows + nav_rows(uid))
+
+
+@command("games", "игры", "игра")
+async def cmd_games(m: Message, args: list, u: sqlite3.Row):
+    text, markup = games_view(u)
+    await m.reply(text, reply_markup=markup)
+
+
+# ───────────────────────── Казино: слоты ─────────────────────────
+
+
+async def run_slots(msg: Message, uid: int, bet: int) -> None:
+    if not charge(uid, bet):
+        await msg.answer("Не хватает денег.")
         return
-    if not charge(u["id"], bet):
-        await m.reply("Не хватает денег.")
-        return
-    dice = await m.answer_dice(emoji="🎰")
+    dice = await msg.answer_dice(emoji="🎰")
     await asyncio.sleep(2.6)
     v = dice.dice.value - 1
     reels = (v % 4, (v // 4) % 4, (v // 16) % 4)
@@ -373,17 +760,48 @@ async def cmd_casino(m: Message, args: list, u: sqlite3.Row):
         win = 0
         title = "Мимо"
     if win:
-        change_balance(u["id"], win)
+        change_balance(uid, win)
     net = win - bet
     sign = "+" if net >= 0 else "−"
-    await dice.reply(
-        f"{line}\n{title}\n{sign}{fmt(abs(net))} · баланс: <b>{fmt(balance_of(u['id']))}</b>"
-    )
+    text = f"{line}\n{title}\n{sign}{fmt(abs(net))} · баланс: <b>{fmt(balance_of(uid))}</b>{broke_hint(uid)}"
+    markup = kbd([[(f"🔁 Ещё раз · {fmt(bet)}", f"sl:{uid}:{bet}")], [("🎮 Игры", f"g:{uid}:menu")]])
+    await dice.reply(text, reply_markup=markup)
+
+
+@command("casino", "казино", "слоты", "slots")
+async def cmd_casino(m: Message, args: list, u: sqlite3.Row):
+    bet = await get_bet(m, args, u, "Использование: /casino [ставка] — или откройте /games")
+    if bet is None:
+        return
+    await run_slots(m, u["id"], bet)
+
+
+# ───────────────────────── Казино: рулетка ─────────────────────────
+
+
+def roulette_play(uid: int, bet: int, kind: str, number):
+    """→ текст результата или None, если не хватило денег."""
+    if not charge(uid, bet):
+        return None
+    spin = random.randint(0, 36)
+    color = "🟢" if spin == 0 else ("🔴" if spin in RED_NUMBERS else "⚫")
+    if kind == "number":
+        win = bet * 36 if spin == number else 0
+    elif kind == "red":
+        win = bet * 2 if color == "🔴" else 0
+    else:
+        win = bet * 2 if color == "⚫" else 0
+    if win:
+        change_balance(uid, win)
+    net = win - bet
+    text = f"🎯 Выпало: {color} <b>{spin}</b>\n"
+    text += f"🎉 Выигрыш: +{fmt(net)}" if win else f"😢 Проигрыш: −{fmt(bet)}"
+    return f"{text}\nБаланс: <b>{fmt(balance_of(uid))}</b>{broke_hint(uid)}"
 
 
 @command("roulette", "рулетка", "рул")
 async def cmd_roulette(m: Message, args: list, u: sqlite3.Row):
-    usage = "Использование: /roulette [ставка] [красное|чёрное|число 0-36]"
+    usage = "Использование: /roulette [ставка] [красное|чёрное|число 0-36] — или откройте /games"
     if len(args) < 2:
         await m.reply(usage)
         return
@@ -402,23 +820,8 @@ async def cmd_roulette(m: Message, args: list, u: sqlite3.Row):
     bet = await get_bet(m, args[:1], u, usage)
     if bet is None:
         return
-    if not charge(u["id"], bet):
-        await m.reply("Не хватает денег.")
-        return
-    spin = random.randint(0, 36)
-    color = "🟢" if spin == 0 else ("🔴" if spin in RED_NUMBERS else "⚫")
-    if kind == "number":
-        win = bet * 36 if spin == number else 0
-    elif kind == "red":
-        win = bet * 2 if color == "🔴" else 0
-    else:
-        win = bet * 2 if color == "⚫" else 0
-    if win:
-        change_balance(u["id"], win)
-    net = win - bet
-    result = f"🎯 Выпало: {color} <b>{spin}</b>\n"
-    result += f"🎉 Выигрыш: +{fmt(net)}" if win else f"😢 Проигрыш: −{fmt(bet)}"
-    await m.reply(f"{result}\nБаланс: <b>{fmt(balance_of(u['id']))}</b>")
+    text = roulette_play(u["id"], bet, kind, number)
+    await m.reply(text or "Не хватает денег.")
 
 
 # ───────────────────────── Все или ничего ─────────────────────────
@@ -426,20 +829,31 @@ async def cmd_roulette(m: Message, args: list, u: sqlite3.Row):
 allin_pending = {}  # "chat:msg" -> (uid, ts)
 
 
+def allin_prompt(u: sqlite3.Row):
+    uid = u["id"]
+    text = (
+        f"💥 <b>Все или ничего!</b>\nСтавка: весь баланс — <b>{fmt(u['balance'])}</b>\n"
+        f"Шанс выиграть: {int(ALLIN_WIN_CHANCE * 100)}%, выигрыш x2."
+    )
+    markup = kbd([[("🔥 Рискнуть", f"allin:{uid}:y"), ("Отмена", f"allin:{uid}:n")]])
+    return text, markup
+
+
+def allin_register(msg: Message, uid: int) -> None:
+    now = time.time()
+    for k in [k for k, v in allin_pending.items() if now - v[1] > 300]:
+        allin_pending.pop(k, None)
+    allin_pending[f"{msg.chat.id}:{msg.message_id}"] = (uid, now)
+
+
 @command("allin", "вабанк", "ва-банк", "ва_банк", "все_или_ничего")
 async def cmd_allin(m: Message, args: list, u: sqlite3.Row):
     if u["balance"] < ALLIN_MIN_BALANCE:
         await m.reply(f"Для игры нужно минимум {ALLIN_MIN_BALANCE} 💰")
         return
-    kb = InlineKeyboardBuilder()
-    kb.button(text="🔥 Рискнуть", callback_data=f"allin:{u['id']}:y")
-    kb.button(text="Отмена", callback_data=f"allin:{u['id']}:n")
-    sent = await m.reply(
-        f"💥 <b>Все или ничего!</b>\nСтавка: весь баланс — <b>{fmt(u['balance'])}</b>\n"
-        f"Шанс выиграть: {int(ALLIN_WIN_CHANCE * 100)}%, выигрыш x2.",
-        reply_markup=kb.as_markup(),
-    )
-    allin_pending[f"{sent.chat.id}:{sent.message_id}"] = (u["id"], time.time())
+    text, markup = allin_prompt(u)
+    sent = await m.reply(text, reply_markup=markup)
+    allin_register(sent, u["id"])
 
 
 # ───────────────────────── Дуэли ─────────────────────────
@@ -469,78 +883,172 @@ async def cmd_duel(m: Message, args: list, u: sqlite3.Row):
         duels.pop(k, None)
     duel_id = secrets.token_hex(4)
     duels[duel_id] = {"a": u["id"], "b": t["id"], "bet": bet, "ts": now}
-    kb = InlineKeyboardBuilder()
-    kb.button(text="⚔️ Принять", callback_data=f"duel:{duel_id}:y")
-    kb.button(text="Отказаться", callback_data=f"duel:{duel_id}:n")
+    markup = kbd([[("⚔️ Принять", f"duel:{duel_id}:y"), ("Отказаться", f"duel:{duel_id}:n")]])
     await m.answer(
         f"⚔️ {mention(u['id'], u['name'])} вызывает {mention(t['id'], t['name'])} на дуэль!\n"
         f"Ставка: <b>{fmt(bet)}</b> каждый. На ответ — {DUEL_TTL // 60} мин.",
-        reply_markup=kb.as_markup(),
+        reply_markup=markup,
     )
 
 
 # ───────────────────────── Бизнесы ─────────────────────────
 
 
-def pending_income(row: sqlite3.Row, now: int) -> int:
-    base = BIZ_BY_ID[row["biz_id"]][3]
-    hours = min(max(now - row["last_collect"], 0) / 3600, BIZ_MAX_HOURS)
-    return int(base * row["level"] * hours)
-
-
-def collect_all(uid: int) -> int:
-    now = int(time.time())
+def biz_rows(uid: int) -> list:
     rows = db.execute("SELECT * FROM biz WHERE user_id=?", (uid,)).fetchall()
+    return sorted(rows, key=lambda r: BIZ_ORDER.get(r["biz_id"], 99))
+
+
+def get_biz(uid: int, bid: str):
+    return db.execute("SELECT * FROM biz WHERE user_id=? AND biz_id=?", (uid, bid)).fetchone()
+
+
+def hourly(row: sqlite3.Row) -> int:
+    return BIZ_BY_ID[row["biz_id"]][3] * row["level"]
+
+
+def cap_hours(row: sqlite3.Row) -> int:
+    return BIZ_MANAGER_HOURS if row["manager"] else BIZ_BASE_HOURS
+
+
+def pending_income(row: sqlite3.Row, now: int) -> int:
+    hours = min(max(now - row["last_collect"], 0) / 3600, cap_hours(row))
+    return int(hourly(row) * hours)
+
+
+def storage_bar(row: sqlite3.Row, now: int) -> str:
+    cap = cap_hours(row)
+    hours = min(max(now - row["last_collect"], 0) / 3600, cap)
+    return f"{bar(hours / cap)} {hours:.1f}/{cap} ч"
+
+
+def upgrade_cost(price: int, level: int) -> int:
+    return price * level
+
+
+def invested(price: int, level: int) -> int:
+    """Сколько вложено в бизнес: покупка + все улучшения (без менеджера)."""
+    return price * (1 + level * (level - 1) // 2)
+
+
+def sell_value(row: sqlite3.Row) -> int:
+    return invested(BIZ_BY_ID[row["biz_id"]][2], row["level"]) // 2
+
+
+def collect_rows(uid: int, bid: str = None) -> int:
+    now = int(time.time())
+    rows = [get_biz(uid, bid)] if bid else biz_rows(uid)
+    rows = [r for r in rows if r is not None]
     total = sum(pending_income(r, now) for r in rows)
-    if rows:
-        db.execute("UPDATE biz SET last_collect=? WHERE user_id=?", (now, uid))
-        db.commit()
+    for r in rows:
+        db.execute(
+            "UPDATE biz SET last_collect=? WHERE user_id=? AND biz_id=?", (now, uid, r["biz_id"])
+        )
+    db.commit()
     if total:
         change_balance(uid, total)
     return total
 
 
-def biz_view(uid: int):
+def biz_main_view(u: sqlite3.Row):
+    uid = u["id"]
     now = int(time.time())
-    owned = {r["biz_id"]: r for r in db.execute("SELECT * FROM biz WHERE user_id=?", (uid,))}
-    total = sum(pending_income(r, now) for r in owned.values())
-    lines = [f"🏢 <b>Бизнесы</b>\n💰 Баланс: {fmt(balance_of(uid))}\n"]
-    kb = InlineKeyboardBuilder()
+    rows = biz_rows(uid)
+    total = sum(pending_income(r, now) for r in rows)
+    income = sum(hourly(r) for r in rows)
+    lines = ["🏢 <b>Мои бизнесы</b>", f"💰 Баланс: <b>{fmt(u['balance'])}</b>"]
+    if rows:
+        lines.append(f"📈 Доход: {fmt(income)}/ч · 📦 накоплено: {fmt(total)}\n")
+        for r in rows:
+            title = BIZ_BY_ID[r["biz_id"]][1]
+            mgr = " 🧑‍💼" if r["manager"] else ""
+            lines.append(f"{title} · ур. {r['level']}{mgr} · {fmt(hourly(r))}/ч\n   {storage_bar(r, now)}")
+    else:
+        lines.append("\nУ вас пока нет бизнесов. Загляните в магазин и купите первый 👇")
+    keys = []
     if total > 0:
-        kb.button(text=f"💰 Собрать {fmt(total)}", callback_data=f"biz:{uid}:col:0")
-    for bid, title, price, income in BUSINESSES:
-        row = owned.get(bid)
-        if row:
-            lvl = row["level"]
-            lines.append(
-                f"{title} · ур. {lvl} · {fmt(income * lvl)}/ч · накоплено {fmt(pending_income(row, now))}"
-            )
-            if lvl < MAX_BIZ_LEVEL:
-                kb.button(
-                    text=f"⬆️ {title} → ур. {lvl + 1} · {fmt(price * lvl)}",
-                    callback_data=f"biz:{uid}:up:{bid}",
-                )
-        else:
-            lines.append(f"{title} · цена {fmt(price)} · {fmt(income)}/ч")
-            kb.button(text=f"🛒 {title} · {fmt(price)}", callback_data=f"biz:{uid}:buy:{bid}")
-    lines.append(f"\nДоход копится до {BIZ_MAX_HOURS} ч — не забывайте собирать.")
-    kb.adjust(1)
-    return "\n".join(lines), kb.as_markup()
+        keys.append([(f"💰 Собрать всё · {fmt(total)}", f"biz:{uid}:colall:0")])
+    keys.append([("🛒 Магазин бизнесов", f"biz:{uid}:shop:0")])
+    owned = [(f"{BIZ_BY_ID[r['biz_id']][1]} · ур.{r['level']}", f"biz:{uid}:card:{r['biz_id']}") for r in rows]
+    keys += chunk(owned, 2)
+    return "\n".join(lines), kbd(keys + nav_rows(uid))
+
+
+def biz_shop_view(u: sqlite3.Row):
+    uid = u["id"]
+    owned_ids = {r["biz_id"] for r in biz_rows(uid)}
+    avail = [b for b in BUSINESSES if b[0] not in owned_ids]
+    lines = ["🛒 <b>Магазин бизнесов</b>", f"💰 Баланс: <b>{fmt(u['balance'])}</b>"]
+    keys = []
+    for bid, title, price, inc in avail:
+        lines.append(f"\n{title}\n   💵 {fmt(price)} · 📈 {fmt(inc)}/ч · окупается за ~{price / inc:.0f} ч")
+        keys.append([(f"🛒 {title} · {fmt(price)}", f"biz:{uid}:buy:{bid}")])
+    if not avail:
+        lines.append("\nВы владеете всеми бизнесами! 🏆")
+    keys.append([("⬅️ Мои бизнесы", f"biz:{uid}:main:0")])
+    return "\n".join(lines), kbd(keys)
+
+
+def biz_card_view(u: sqlite3.Row, bid: str):
+    uid = u["id"]
+    row = get_biz(uid, bid)
+    if row is None:
+        return biz_main_view(u)
+    _, title, price, inc = BIZ_BY_ID[bid]
+    now = int(time.time())
+    lvl = row["level"]
+    pend = pending_income(row, now)
+    lines = [
+        f"{title} · уровень {lvl}/{MAX_BIZ_LEVEL}",
+        f"💰 Баланс: <b>{fmt(u['balance'])}</b>\n",
+        f"📈 Доход: {fmt(hourly(row))}/ч",
+        f"📦 Накоплено: {fmt(pend)}\n   {storage_bar(row, now)}",
+        f"🧑‍💼 Менеджер: {'нанят — копит до ' + str(BIZ_MANAGER_HOURS) + ' ч' if row['manager'] else 'нет — копит до ' + str(BIZ_BASE_HOURS) + ' ч'}",
+    ]
+    keys = []
+    if pend > 0:
+        keys.append([(f"💰 Собрать · {fmt(pend)}", f"biz:{uid}:col:{bid}")])
+    if lvl < MAX_BIZ_LEVEL:
+        cost = upgrade_cost(price, lvl)
+        lines.append(f"⬆️ Улучшение до {lvl + 1} ур.: {fmt(cost)} (доход +{fmt(inc)}/ч)")
+        keys.append([(f"⬆️ Улучшить до {lvl + 1} ур. · {fmt(cost)}", f"biz:{uid}:up:{bid}")])
+    else:
+        lines.append("⭐ Максимальный уровень")
+    if not row["manager"]:
+        keys.append([(f"🧑‍💼 Нанять менеджера · {fmt(price)}", f"biz:{uid}:mgr:{bid}")])
+    lines.append(f"💸 Цена продажи: {fmt(sell_value(row))}")
+    keys.append([("💸 Продать", f"biz:{uid}:sell:{bid}"), ("⬅️ Назад", f"biz:{uid}:main:0")])
+    return "\n".join(lines), kbd(keys)
+
+
+def biz_sell_view(u: sqlite3.Row, bid: str):
+    uid = u["id"]
+    row = get_biz(uid, bid)
+    if row is None:
+        return biz_main_view(u)
+    now = int(time.time())
+    title = BIZ_BY_ID[bid][1]
+    text = (
+        f"💸 <b>Продать {title}?</b>\n"
+        f"Вы получите: {fmt(sell_value(row))} (половина вложений) + накопленное {fmt(pending_income(row, now))}.\n"
+        "Менеджер не возвращается. Действие нельзя отменить."
+    )
+    return text, kbd([[("✅ Да, продать", f"biz:{uid}:sellok:{bid}"), ("❌ Отмена", f"biz:{uid}:card:{bid}")]])
 
 
 @command("business", "бизнес", "бизнесы", "биз")
 async def cmd_business(m: Message, args: list, u: sqlite3.Row):
-    text, markup = biz_view(u["id"])
+    text, markup = biz_main_view(u)
     await m.reply(text, reply_markup=markup)
 
 
 @command("collect", "собрать")
 async def cmd_collect(m: Message, args: list, u: sqlite3.Row):
-    total = collect_all(u["id"])
+    total = collect_rows(u["id"])
     if total:
         await m.reply(f"💰 Собрано с бизнесов: <b>+{fmt(total)}</b>")
     else:
-        await m.reply("Пока нечего собирать. Купите бизнес: /business")
+        await m.reply("Пока нечего собирать. Откройте /business и купите бизнес.")
 
 
 # ───────────────────────── Обработка сообщений ─────────────────────────
@@ -552,72 +1060,108 @@ dp = Dispatcher()
 async def on_text(m: Message):
     if m.from_user is None or m.from_user.is_bot:
         return
-    parts = m.text.split()
-    if not parts:
-        return
-    first = parts[0].lower()
-    if not first.startswith("/") and not PLAIN_COMMANDS:
-        return
-    name, _, target_bot = first.partition("@")
-    if target_bot and BOT_USERNAME and target_bot != BOT_USERNAME.lower():
-        return  # команда адресована другому боту
-    cmd = name.lstrip("/")
-    args = parts[1:]
-    if cmd in ("все", "всё") and len(args) >= 2 and args[0].lower() == "или" and args[1].lower().startswith("ничего"):
-        cmd, args = "allin", args[2:]
+    text = m.text.strip()
+    cmd = MENU_BUTTONS.get(text.lower())
+    args = []
+    if cmd is None:
+        parts = text.split()
+        if not parts:
+            return
+        first = parts[0].lower()
+        if not first.startswith("/") and not PLAIN_COMMANDS:
+            return
+        name, _, target_bot = first.partition("@")
+        if target_bot and BOT_USERNAME and target_bot != BOT_USERNAME.lower():
+            return  # команда адресована другому боту
+        cmd = name.lstrip("/")
+        args = parts[1:]
+        if cmd in ("все", "всё") and len(args) >= 2 and args[0].lower() == "или" and args[1].lower().startswith("ничего"):
+            cmd, args = "allin", args[2:]
     fn = COMMANDS.get(cmd)
     if fn is None:
         return
     u = get_user(m.from_user.id, m.from_user.full_name)
-    await fn(m, args, u)
+    try:
+        await fn(m, args, u)
+    except Exception:
+        logging.exception("Ошибка в команде %s", cmd)
+        try:
+            await m.reply("⚠️ Что-то пошло не так, попробуйте ещё раз.")
+        except Exception:
+            pass
 
 
 # ───────────────────────── Кнопки ─────────────────────────
 
+VIEWS = {
+    "profile": profile_view,
+    "work": work_view,
+    "biz": biz_main_view,
+    "games": games_view,
+    "top": top_view,
+}
+
+
+async def cb_nav(c: CallbackQuery, p: list):
+    uid, where = int(p[0]), p[1]
+    if not await owner_check(c, uid):
+        return
+    u = get_user(uid, c.from_user.full_name)
+    note = None
+    if where == "bonus":
+        _, note = claim_bonus(u)
+        where = "profile"
+    view = VIEWS.get(where)
+    if view is None:
+        await safe_answer(c)
+        return
+    text, markup = view(get_user(uid, c.from_user.full_name))
+    await safe_edit(c.message, text, markup)
+    await safe_answer(c, note, bool(note))
+
 
 async def cb_work(c: CallbackQuery, p: list):
     uid, idx = int(p[0]), int(p[1])
-    if c.from_user.id != uid:
-        await c.answer("Это не ваше меню", show_alert=True)
+    if not await owner_check(c, uid):
         return
     u = get_user(uid, c.from_user.full_name)
     left = u["last_work"] + WORK_COOLDOWN - int(time.time())
     if left > 0:
-        await c.answer(f"Отдых ещё {fmt_time(left)}", show_alert=True)
+        await safe_answer(c, f"Отдых ещё {fmt_time(left)}", True)
+        return
+    if not 0 <= idx < len(JOBS):
+        await safe_answer(c)
         return
     job = JOBS[idx]
     if level_of(u["xp"]) < job[2]:
-        await c.answer("Эта работа вам пока недоступна", show_alert=True)
+        await safe_answer(c, "Эта работа вам пока недоступна", True)
         return
     db.execute("UPDATE users SET last_work=? WHERE id=?", (int(time.time()), uid))
     db.commit()
     question, answer, opts = make_task(idx)
     tasks[uid] = {"job": idx, "answer": answer, "opts": opts, "ts": time.time()}
-    kb = InlineKeyboardBuilder()
-    for i, o in enumerate(opts):
-        kb.button(text=str(o), callback_data=f"ans:{uid}:{i}")
-    kb.adjust(2)
+    rows = chunk([(str(o), f"ans:{uid}:{i}") for i, o in enumerate(opts)], 2)
     await safe_edit(
         c.message,
         f"{job[1]}\n\n📝 Задание: сколько будет <b>{question}</b>?\n⏱ У вас {TASK_TIME_LIMIT} секунд.",
-        kb.as_markup(),
+        kbd(rows),
     )
-    await c.answer()
+    await safe_answer(c)
 
 
 async def cb_answer(c: CallbackQuery, p: list):
     uid, i = int(p[0]), int(p[1])
-    if c.from_user.id != uid:
-        await c.answer("Это не ваше задание", show_alert=True)
+    if not await owner_check(c, uid):
         return
     task = tasks.pop(uid, None)
     if task is None:
-        await c.answer("Задание уже закрыто", show_alert=True)
+        await safe_answer(c, "Задание уже закрыто", True)
         return
     u = get_user(uid, c.from_user.full_name)
+    markup = kbd(nav_rows(uid))
     if time.time() - task["ts"] > TASK_TIME_LIMIT:
-        await safe_edit(c.message, "⌛ Время вышло — смена потеряна.")
-        await c.answer()
+        await safe_edit(c.message, "⌛ Время вышло — смена потеряна.", markup)
+        await safe_answer(c)
         return
     job = JOBS[task["job"]]
     if task["opts"][i] == task["answer"]:
@@ -634,37 +1178,127 @@ async def cb_answer(c: CallbackQuery, p: list):
     db.commit()
     if level_of(u["xp"] + xp) > old_level:
         text += f"\n🎉 Новый уровень: {level_of(u['xp'] + xp)}!"
-    await safe_edit(c.message, f"{job[1]}\n\n{text}")
-    await c.answer()
+    text += f"\n⏳ Следующая смена через {fmt_time(WORK_COOLDOWN)}."
+    await safe_edit(c.message, f"{job[1]}\n\n{text}", markup)
+    await safe_answer(c)
+
+
+async def cb_games(c: CallbackQuery, p: list):
+    uid, where = int(p[0]), p[1]
+    if not await owner_check(c, uid):
+        return
+    u = get_user(uid, c.from_user.full_name)
+    back = [("⬅️ Игры", f"g:{uid}:menu")]
+    if where == "menu":
+        text, markup = games_view(u)
+    elif where == "slots":
+        text = (
+            f"🎰 <b>Слоты</b> · баланс {fmt(u['balance'])}\nВыберите ставку.\n"
+            "Три семёрки x20 · три одинаковых x8 · пара — возврат 50%.\n"
+            "Своя ставка: /casino 777"
+        )
+        markup = kbd(chunk([(fmt(b), f"sl:{uid}:{b}") for b in BET_PRESETS], 3) + [back])
+    elif where == "roul":
+        text = (
+            f"🎡 <b>Рулетка</b> · баланс {fmt(u['balance'])}\nВыберите ставку, затем цвет.\n"
+            "Своя ставка или число: /roulette 500 17"
+        )
+        markup = kbd(chunk([(fmt(b), f"rb:{uid}:{b}") for b in BET_PRESETS], 3) + [back])
+    elif where == "allin":
+        if u["balance"] < ALLIN_MIN_BALANCE:
+            await safe_answer(c, f"Для игры нужно минимум {ALLIN_MIN_BALANCE} 💰", True)
+            return
+        text, markup = allin_prompt(u)
+        allin_register(c.message, uid)
+    elif where == "duel":
+        text = (
+            "⚔️ <b>Дуэль</b>\nВ группе ответьте на сообщение соперника командой "
+            f"/duel [ставка]. Победитель забирает банк (комиссия {int(DUEL_FEE * 100)}%)."
+        )
+        markup = kbd([back])
+    else:
+        await safe_answer(c)
+        return
+    await safe_edit(c.message, text, markup)
+    await safe_answer(c)
+
+
+async def cb_slots(c: CallbackQuery, p: list):
+    uid, bet = int(p[0]), int(p[1])
+    if not await owner_check(c, uid):
+        return
+    u = get_user(uid, c.from_user.full_name)
+    if bet < MIN_BET or u["balance"] < bet:
+        await safe_answer(c, f"Не хватает денег. Баланс: {fmt(u['balance'])}", True)
+        return
+    await safe_answer(c)
+    await run_slots(c.message, uid, bet)
+
+
+async def cb_roul_bet(c: CallbackQuery, p: list):
+    uid, bet = int(p[0]), int(p[1])
+    if not await owner_check(c, uid):
+        return
+    u = get_user(uid, c.from_user.full_name)
+    if bet < MIN_BET or u["balance"] < bet:
+        await safe_answer(c, f"Не хватает денег. Баланс: {fmt(u['balance'])}", True)
+        return
+    rows = [
+        [("🔴 Красное x2", f"rl:{uid}:{bet}:r"), ("⚫ Чёрное x2", f"rl:{uid}:{bet}:b")],
+        [("🟢 Зеро x36", f"rl:{uid}:{bet}:z")],
+        [("⬅️ Другая ставка", f"g:{uid}:roul")],
+    ]
+    await safe_edit(c.message, f"🎡 <b>Рулетка</b> · ставка {fmt(bet)}\nНа что ставите?", kbd(rows))
+    await safe_answer(c)
+
+
+async def cb_roul(c: CallbackQuery, p: list):
+    uid, bet, ch = int(p[0]), int(p[1]), p[2]
+    if not await owner_check(c, uid):
+        return
+    spec = {"r": ("red", None), "b": ("black", None), "z": ("number", 0)}.get(ch)
+    if spec is None or bet < MIN_BET:
+        await safe_answer(c)
+        return
+    text = roulette_play(uid, bet, spec[0], spec[1])
+    if text is None:
+        await safe_answer(c, f"Не хватает денег. Баланс: {fmt(balance_of(uid))}", True)
+        return
+    rows = [
+        [(f"🔁 Ещё раз · {fmt(bet)}", f"rl:{uid}:{bet}:{ch}")],
+        [("🎡 Другая ставка", f"g:{uid}:roul"), ("🎮 Игры", f"g:{uid}:menu")],
+    ]
+    await safe_edit(c.message, text, kbd(rows))
+    await safe_answer(c)
 
 
 async def cb_allin(c: CallbackQuery, p: list):
     uid, action = int(p[0]), p[1]
-    if c.from_user.id != uid:
-        await c.answer("Это не ваша ставка", show_alert=True)
+    if not await owner_check(c, uid):
         return
+    markup = kbd([[("🎮 Игры", f"g:{uid}:menu")]])
     key = f"{c.message.chat.id}:{c.message.message_id}"
     entry = allin_pending.pop(key, None)
     if entry is None or time.time() - entry[1] > 120:
-        await safe_edit(c.message, "Ставка устарела.")
-        await c.answer()
+        await safe_edit(c.message, "Ставка устарела.", markup)
+        await safe_answer(c)
         return
     if action == "n":
-        await safe_edit(c.message, "Вы передумали. Благоразумно 😉")
-        await c.answer()
+        await safe_edit(c.message, "Вы передумали. Благоразумно 😉", markup)
+        await safe_answer(c)
         return
     bal = balance_of(uid)
     if bal < ALLIN_MIN_BALANCE or not charge(uid, bal):
-        await safe_edit(c.message, "Недостаточно денег для игры.")
-        await c.answer()
+        await safe_edit(c.message, "Недостаточно денег для игры.", markup)
+        await safe_answer(c)
         return
     if random.random() < ALLIN_WIN_CHANCE:
         change_balance(uid, bal * 2)
         text = f"🎉 <b>ПОБЕДА!</b> Баланс удвоен: +{fmt(bal)}\nТеперь у вас {fmt(bal * 2)} 💰"
     else:
-        text = f"💀 <b>Проигрыш.</b> Вы потеряли {fmt(bal)}.\nНо завтра будет новый бонус!"
-    await safe_edit(c.message, text)
-    await c.answer()
+        text = f"💀 <b>Проигрыш.</b> Вы потеряли {fmt(bal)}.{broke_hint(uid)}"
+    await safe_edit(c.message, text, markup)
+    await safe_answer(c)
 
 
 async def cb_duel(c: CallbackQuery, p: list):
@@ -672,35 +1306,35 @@ async def cb_duel(c: CallbackQuery, p: list):
     d = duels.get(duel_id)
     if d is None:
         await safe_edit(c.message, "Вызов устарел.")
-        await c.answer()
+        await safe_answer(c)
         return
     who = c.from_user.id
     if time.time() - d["ts"] > DUEL_TTL:
         duels.pop(duel_id, None)
         await safe_edit(c.message, "⌛ Вызов на дуэль истёк.")
-        await c.answer()
+        await safe_answer(c)
         return
     if action == "n":
         if who not in (d["a"], d["b"]):
-            await c.answer("Это не ваша дуэль", show_alert=True)
+            await safe_answer(c, "Это не ваша дуэль", True)
             return
         duels.pop(duel_id, None)
         await safe_edit(c.message, "🚫 Дуэль отменена.")
-        await c.answer()
+        await safe_answer(c)
         return
     if who != d["b"]:
-        await c.answer("Принять вызов может только соперник", show_alert=True)
+        await safe_answer(c, "Принять вызов может только соперник", True)
         return
     duels.pop(duel_id, None)
     bet = d["bet"]
     if not charge(d["a"], bet):
         await safe_edit(c.message, "У вызвавшего не хватает денег. Дуэль отменена.")
-        await c.answer()
+        await safe_answer(c)
         return
     if not charge(d["b"], bet):
         change_balance(d["a"], bet)
         await safe_edit(c.message, "У соперника не хватает денег. Дуэль отменена.")
-        await c.answer()
+        await safe_answer(c)
         return
     winner, loser = random.sample([d["a"], d["b"]], 2)
     pot = bet * 2
@@ -716,56 +1350,121 @@ async def cb_duel(c: CallbackQuery, p: list):
         f"<b>+{fmt(payout - bet)}</b>\n💀 Проигравший: {mention(loser, names.get(loser, '?'))} "
         f"−{fmt(bet)}\n(комиссия {int(DUEL_FEE * 100)}%)",
     )
-    await c.answer()
+    await safe_answer(c)
 
 
 async def cb_biz(c: CallbackQuery, p: list):
     uid, action, bid = int(p[0]), p[1], p[2]
-    if c.from_user.id != uid:
-        await c.answer("Это не ваше меню", show_alert=True)
+    if not await owner_check(c, uid):
         return
     get_user(uid, c.from_user.full_name)
     now = int(time.time())
-    if action == "buy":
-        biz = BIZ_BY_ID.get(bid)
-        owned = db.execute("SELECT 1 FROM biz WHERE user_id=? AND biz_id=?", (uid, bid)).fetchone()
-        if biz is None or owned:
-            await c.answer("Уже куплено", show_alert=True)
-            return
-        if not charge(uid, biz[2]):
-            await c.answer("Не хватает денег", show_alert=True)
-            return
-        db.execute("INSERT INTO biz(user_id, biz_id, level, last_collect) VALUES(?,?,1,?)", (uid, bid, now))
-        db.commit()
-        await c.answer(f"Куплено: {biz[1]}")
-    elif action == "up":
-        biz = BIZ_BY_ID.get(bid)
-        row = db.execute("SELECT * FROM biz WHERE user_id=? AND biz_id=?", (uid, bid)).fetchone()
-        if biz is None or row is None or row["level"] >= MAX_BIZ_LEVEL:
-            await c.answer("Улучшение недоступно", show_alert=True)
-            return
-        cost = biz[2] * row["level"]
-        pend = pending_income(row, now)
-        if not charge(uid, cost):
-            await c.answer("Не хватает денег", show_alert=True)
-            return
-        db.execute(
-            "UPDATE biz SET level=level+1, last_collect=? WHERE user_id=? AND biz_id=?", (now, uid, bid)
-        )
-        db.commit()
-        if pend:
-            change_balance(uid, pend)
-        await c.answer(f"Улучшено до уровня {row['level'] + 1}")
+    biz = BIZ_BY_ID.get(bid)
+    row = get_biz(uid, bid) if biz else None
+    note, alert, view = None, False, "main"
+
+    if action == "main":
+        view = "main"
+    elif action == "shop":
+        view = "shop"
+    elif action == "card":
+        if row is None:
+            note, alert = "Этот бизнес вам не принадлежит", True
+        else:
+            view = "card"
+    elif action == "colall":
+        total = collect_rows(uid)
+        note = f"💰 Собрано: +{fmt(total)}" if total else "Пока нечего собирать"
     elif action == "col":
-        total = collect_all(uid)
-        await c.answer(f"Собрано: +{fmt(total)}" if total else "Пока нечего собирать")
-    text, markup = biz_view(uid)
+        if row is None:
+            note, alert = "Этот бизнес вам не принадлежит", True
+        else:
+            total = collect_rows(uid, bid)
+            note = f"💰 Собрано: +{fmt(total)}" if total else "Пока нечего собирать"
+            view = "card"
+    elif action == "buy":
+        view = "shop"
+        if biz is None or row is not None:
+            note, alert = "Этот бизнес уже куплен", True
+        elif not charge(uid, biz[2]):
+            note, alert = "Не хватает денег", True
+        else:
+            db.execute(
+                "INSERT INTO biz(user_id, biz_id, level, last_collect) VALUES(?,?,1,?)", (uid, bid, now)
+            )
+            db.commit()
+            note, view = f"Куплено: {biz[1]} 🎉", "card"
+    elif action == "up":
+        if row is None:
+            note, alert = "Этот бизнес вам не принадлежит", True
+        else:
+            view = "card"
+            if row["level"] >= MAX_BIZ_LEVEL:
+                note, alert = "Максимальный уровень", True
+            else:
+                cost = upgrade_cost(biz[2], row["level"])
+                pend = pending_income(row, now)
+                if not charge(uid, cost):
+                    note, alert = "Не хватает денег", True
+                else:
+                    db.execute(
+                        "UPDATE biz SET level=level+1, last_collect=? WHERE user_id=? AND biz_id=?",
+                        (now, uid, bid),
+                    )
+                    db.commit()
+                    if pend:
+                        change_balance(uid, pend)
+                    note = f"⬆️ Уровень {row['level'] + 1}!" + (f" Накопленное +{fmt(pend)} зачислено." if pend else "")
+    elif action == "mgr":
+        if row is None:
+            note, alert = "Этот бизнес вам не принадлежит", True
+        else:
+            view = "card"
+            if row["manager"]:
+                note, alert = "Менеджер уже нанят", True
+            elif not charge(uid, biz[2]):
+                note, alert = "Не хватает денег", True
+            else:
+                db.execute("UPDATE biz SET manager=1 WHERE user_id=? AND biz_id=?", (uid, bid))
+                db.commit()
+                note = f"🧑‍💼 Менеджер нанят! Копится до {BIZ_MANAGER_HOURS} ч."
+    elif action == "sell":
+        view = "sell" if row else "main"
+    elif action == "sellok":
+        if row is None:
+            note, alert = "Этот бизнес вам не принадлежит", True
+        else:
+            value = sell_value(row)
+            pend = pending_income(row, now)
+            db.execute("DELETE FROM biz WHERE user_id=? AND biz_id=?", (uid, bid))
+            db.commit()
+            change_balance(uid, value + pend)
+            note = f"💸 Продано! Получено {fmt(value + pend)}"
+    else:
+        await safe_answer(c)
+        return
+
+    u = get_user(uid, c.from_user.full_name)
+    if view == "shop":
+        text, markup = biz_shop_view(u)
+    elif view == "card":
+        text, markup = biz_card_view(u, bid)
+    elif view == "sell":
+        text, markup = biz_sell_view(u, bid)
+    else:
+        text, markup = biz_main_view(u)
     await safe_edit(c.message, text, markup)
+    await safe_answer(c, note, alert)
 
 
 CALLBACKS = {
+    "nav": cb_nav,
     "work": cb_work,
     "ans": cb_answer,
+    "g": cb_games,
+    "sl": cb_slots,
+    "rb": cb_roul_bet,
+    "rl": cb_roul,
     "allin": cb_allin,
     "duel": cb_duel,
     "biz": cb_biz,
@@ -775,17 +1474,18 @@ CALLBACKS = {
 @dp.callback_query()
 async def on_callback(c: CallbackQuery):
     if not isinstance(c.message, Message):
-        await c.answer()
+        await safe_answer(c)
         return
     parts = (c.data or "").split(":")
     handler = CALLBACKS.get(parts[0])
     if handler is None:
-        await c.answer()
+        await safe_answer(c)
         return
     try:
         await handler(c, parts[1:])
-    except (ValueError, IndexError, KeyError):
-        await c.answer("Что-то пошло не так, попробуйте ещё раз", show_alert=True)
+    except Exception:
+        logging.exception("Ошибка в кнопке %s", c.data)
+        await safe_answer(c, "Что-то пошло не так, попробуйте ещё раз", True)
 
 
 # ───────────────────────── Запуск ─────────────────────────
@@ -819,14 +1519,18 @@ async def main() -> None:
             BotCommand(command="balance", description="Профиль и баланс"),
             BotCommand(command="bonus", description="Ежедневный бонус"),
             BotCommand(command="work", description="Работа с заданиями"),
+            BotCommand(command="games", description="Меню игр"),
+            BotCommand(command="business", description="Бизнесы"),
+            BotCommand(command="collect", description="Собрать доход с бизнесов"),
+            BotCommand(command="aid", description="Пособие, если вы на нуле"),
+            BotCommand(command="promo", description="Активировать промокод"),
             BotCommand(command="casino", description="Слоты: /casino [ставка]"),
             BotCommand(command="roulette", description="Рулетка"),
             BotCommand(command="allin", description="Все или ничего"),
             BotCommand(command="duel", description="Дуэль (ответом на сообщение)"),
-            BotCommand(command="business", description="Бизнесы"),
-            BotCommand(command="collect", description="Собрать доход"),
             BotCommand(command="pay", description="Перевод игроку"),
             BotCommand(command="top", description="Топ игроков"),
+            BotCommand(command="menu", description="Кнопки быстрого доступа"),
             BotCommand(command="help", description="Список команд"),
         ]
     )
