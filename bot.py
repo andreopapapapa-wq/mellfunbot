@@ -77,7 +77,10 @@ BACKUP_INTERVAL = _env_int("BACKUP_INTERVAL_SEC", 120)  # как часто со
 BACKUP_CHAT_ID = (os.getenv("BACKUP_CHAT_ID") or (str(min(ADMIN_IDS)) if ADMIN_IDS else "")).strip()
 
 # Шахта: добыча без ожидания и без расходуемой энергии.
-MINE_INTERVAL = _env_int("MINE_COOLDOWN_SEC", 0)   # пауза между копаниями, 0 — без паузы
+MINE_INTERVAL = _env_int("MINE_COOLDOWN_SEC", 10)        # перезарядка кирки между копаниями, секунд (0 — без паузы)
+MINE_ENERGY_MAX = 10                                     # максимум «палочек» энергии
+MINE_ENERGY_REGEN_SEC = _env_int("MINE_ENERGY_REGEN_SEC", 300)  # 1 палочка восстанавливается за 5 минут
+ENERGY_DRINK_COST = 1_500                                # энергетик: мгновенно восстанавливает всю энергию
 MARKET_REFRESH = 5 * 60
 ORES = [
     ("stone", "🪨 Камень", 12, 1, 0.43),
@@ -165,7 +168,9 @@ SCHEMA = """
         user_id INTEGER PRIMARY KEY,
         xp INTEGER NOT NULL DEFAULT 0,
         pickaxe INTEGER NOT NULL DEFAULT 1,
-        last_mine INTEGER NOT NULL DEFAULT 0
+        last_mine INTEGER NOT NULL DEFAULT 0,
+        energy INTEGER NOT NULL DEFAULT 10,
+        energy_ts INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS ore_inventory(
         user_id INTEGER NOT NULL,
@@ -202,6 +207,8 @@ SCHEMA = """
 """
 
 DEFAULT_PROMOS = ("АНДРЕЙ", "ДМИТРИЙ", "МАРИАН", "БАЛАНЬЕЗЕ", "КАБАН")  # по 1 000, один раз на аккаунт
+# Одноразовые: каждый код может активировать только ОДИН игрок (максимум 1 активация на весь бот).
+ONE_TIME_PROMOS = {"ДИМАС": 250_000, "МАРИК": 100_000, "АНДРЮХА": 500_000}
 
 
 def _ensure_column(table: str, column: str, ddl: str) -> None:
@@ -220,11 +227,18 @@ def init_db() -> None:
     _ensure_column("biz", "tax_debt", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column("biz", "frozen_income", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column("btc_market", "prev", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column("mining", "energy", "INTEGER NOT NULL DEFAULT 10")
+    _ensure_column("mining", "energy_ts", "INTEGER NOT NULL DEFAULT 0")
     now = int(time.time())
     for code in DEFAULT_PROMOS:
         db.execute(
             "INSERT OR IGNORE INTO promos(code, reward, max_uses, uses, expires, created) VALUES(?,1000,0,0,0,?)",
             (code, now),
+        )
+    for code, reward in ONE_TIME_PROMOS.items():
+        db.execute(
+            "INSERT OR IGNORE INTO promos(code, reward, max_uses, uses, expires, created) VALUES(?,?,1,0,0,?)",
+            (code, reward, now),
         )
     for ore in ORES:
         db.execute("INSERT OR IGNORE INTO ore_market(ore_id, price, updated) VALUES(?,?,?)", (ore[0], ore[2], now))
@@ -565,7 +579,7 @@ HELP = """🎮 <b>Игровой бот</b>
 /balance — профиль и баланс
 /bonus — ежедневный бонус (чем длиннее серия, тем больше)
 /work — работа с заданиями
-/mine — шахта, улучшение кирки и рынок руды
+/mine — шахта: добыча (энергия ⚡ и перезарядка), магазин, рынок руды
 /crypto — BTC: баланс, курс, покупка и майнинг
 /business — бизнесы с улучшениями до 5 уровня, /collect — собрать доход
 /bank — вклады в банк, /deposit сумма срок — открыть вклад (1, 3 или 7 дней)
@@ -958,10 +972,79 @@ def market_price(ore_id: str) -> int:
     row = db.execute("SELECT price FROM ore_market WHERE ore_id=?", (ore_id,)).fetchone()
     return row["price"] if row else ORE_BY_ID[ore_id][2]
 
-def mine_view(uid: int, notice: str = ""):
+def energy_bars(energy: int) -> str:
+    return "▮" * energy + "▯" * (MINE_ENERGY_MAX - energy)
+
+
+def energy_state(uid: int):
+    """→ (энергия, секунд до следующей палочки; 0 — если энергия полная). Восстановление считается по времени."""
+    m = mining_row(uid)
+    now = int(time.time())
+    energy, ts = m["energy"], m["energy_ts"]
+    if energy >= MINE_ENERGY_MAX:
+        return MINE_ENERGY_MAX, 0
+    ticks = max(0, (now - ts) // MINE_ENERGY_REGEN_SEC)
+    if ticks:
+        energy = min(MINE_ENERGY_MAX, energy + ticks)
+        ts = ts + ticks * MINE_ENERGY_REGEN_SEC
+        db.execute("UPDATE mining SET energy=?, energy_ts=? WHERE user_id=?", (energy, ts, uid))
+        db.commit()
+        if energy >= MINE_ENERGY_MAX:
+            return MINE_ENERGY_MAX, 0
+    return energy, max(0, ts + MINE_ENERGY_REGEN_SEC - now)
+
+
+def energy_line(energy: int, left: int) -> str:
+    tail = " · полная" if energy >= MINE_ENERGY_MAX else f" · +1 через {fmt_time(left)}"
+    return f"⚡ Энергия: <b>{energy_bars(energy)} {energy}/{MINE_ENERGY_MAX}</b>{tail}"
+
+
+def perform_dig(uid: int):
+    """Одна добыча. → (успех, текст). Тратит 1 палочку энергии и запускает перезарядку кирки."""
+    m = mining_row(uid)
+    now = int(time.time())
+    if MINE_INTERVAL > 0:
+        wait = m["last_mine"] + MINE_INTERVAL - now
+        if wait > 0:
+            return False, f"🔄 Перезарядка кирки: ещё {wait} с"
+    energy, left = energy_state(uid)
+    if energy < 1:
+        return False, (
+            f"🪫 Нет энергии. Следующая палочка через {fmt_time(left)} — "
+            f"или купите энергетик в магазине шахты ({fmt(ENERGY_DRINK_COST)} 💰)."
+        )
     m = mining_row(uid)
     lvl = mine_level(m["xp"])
+    eligible = [o for o in ORES if o[3] <= lvl and o[3] <= m["pickaxe"] * 2]
+    ore = random.choices(eligible, weights=[o[4] for o in eligible], k=1)[0]
+    qty = random.randint(1, 2 + min(m["pickaxe"] // 2, 4))
+    xp_gain = random.randint(12, 20)
+    # Таймер восстановления стартует с первой потраченной палочки (пока энергия полная, он не тикает).
+    new_ts = now if energy >= MINE_ENERGY_MAX else m["energy_ts"]
+    db.execute(
+        "UPDATE mining SET xp=xp+?, last_mine=?, energy=?, energy_ts=? WHERE user_id=?",
+        (xp_gain, now, energy - 1, new_ts, uid),
+    )
+    db.execute(
+        "INSERT INTO ore_inventory(user_id,ore_id,amount) VALUES(?,?,?) "
+        "ON CONFLICT(user_id,ore_id) DO UPDATE SET amount=amount+excluded.amount",
+        (uid, ore[0], qty),
+    )
+    db.commit()
+    new_lvl = mine_level(m["xp"] + xp_gain)
+    text = f"🎉 <b>ДОБЫЧА УДАЛАСЬ!</b>\n{ore[1]} × <b>{qty}</b>\n⭐ Опыт: +{xp_gain}"
+    if new_lvl > lvl:
+        text += f"\n🏆 <b>Новый уровень шахтёра: {new_lvl}!</b>"
+    return True, text
+
+
+def mine_view(uid: int, notice: str = ""):
+    m = mining_row(uid)
+    now = int(time.time())
+    lvl = mine_level(m["xp"])
     xp_in_level = m["xp"] % 100
+    energy, left = energy_state(uid)
+    cooldown = max(0, m["last_mine"] + MINE_INTERVAL - now) if MINE_INTERVAL > 0 else 0
     inv = db.execute(
         "SELECT ore_id,amount FROM ore_inventory WHERE user_id=? AND amount>0 ORDER BY amount DESC",
         (uid,),
@@ -973,8 +1056,10 @@ def mine_view(uid: int, notice: str = ""):
         "⛏ <b>ШАХТА</b>",
         f"⛏ Шахтёр: <b>ур. {lvl}</b>  ·  ⭐ {xp_in_level}/100 XP",
         f"🪓 Кирка: <b>ур. {m['pickaxe']}</b>",
+        energy_line(energy, left),
+        f"🔄 Перезарядка кирки: {'готова' if cooldown == 0 else f'ещё {cooldown} с'}",
         "",
-        "Нажимай «Добыть» — без ожидания, энергии и лимита попыток.",
+        f"Каждая добыча тратит 1 палочку энергии, затем кирка перезаряжается {MINE_INTERVAL} с.",
     ]
     if notice:
         lines.extend(["", notice])
@@ -988,46 +1073,58 @@ def mine_view(uid: int, notice: str = ""):
     else:
         lines.append("Пока пусто. Первая добыча уже ждёт тебя!")
     if next_cost:
-        lines.append(f"\n🛠 Следующая кирка: ур. {m['pickaxe'] + 1} за <b>{fmt(next_cost)} 💰</b>")
+        lines.append(f"\n🛠 Следующая кирка: ур. {m['pickaxe'] + 1} за <b>{fmt(next_cost)} 💰</b> (в магазине)")
     else:
         lines.append("\n🛠 Кирка максимального уровня")
 
     rows = [
         [("⛏ Добыть руду", f"mine:{uid}:dig"), ("📊 Рынок", f"mine:{uid}:market")],
-        [("💰 Продать руду", f"mine:{uid}:sell"), ("🪓 Улучшить кирку", f"mine:{uid}:upgrade")],
+        [("💰 Продать руду", f"mine:{uid}:sell"), ("🛒 Магазин", f"mine:{uid}:shop")],
     ]
     return "\n".join(lines), kbd(rows + nav_rows(uid))
+
+
+def mine_shop_view(uid: int, notice: str = ""):
+    m = mining_row(uid)
+    energy, left = energy_state(uid)
+    next_cost = PICKAXE_COSTS.get(m["pickaxe"] + 1)
+    lines = [
+        "🛒 <b>Магазин шахты</b>",
+        f"💰 Баланс: <b>{fmt(balance_of(uid))}</b>",
+        energy_line(energy, left),
+        "",
+        f"🥤 <b>Энергетик</b> — {fmt(ENERGY_DRINK_COST)} 💰\n   Мгновенно восстанавливает всю энергию до {MINE_ENERGY_MAX}/{MINE_ENERGY_MAX}.",
+    ]
+    if next_cost:
+        lines.append(
+            f"\n🪓 <b>Кирка</b> ур. {m['pickaxe']} → {m['pickaxe'] + 1} — {fmt(next_cost)} 💰\n   Редкая руда и больше добычи за раз."
+        )
+    else:
+        lines.append("\n🪓 Кирка максимального уровня")
+    if notice:
+        lines.extend(["", notice])
+    rows = [[(f"🥤 Купить энергетик · {fmt(ENERGY_DRINK_COST)}", f"mine:{uid}:drink")]]
+    if next_cost:
+        rows.append([(f"🪓 Улучшить кирку · {fmt(next_cost)}", f"mine:{uid}:upgrade")])
+    rows.append([("⬅️ В шахту", f"mine:{uid}:menu"), ("🏠 Меню", f"nav:{uid}:profile")])
+    return "\n".join(lines), kbd(rows)
+
 
 @command("mine", "шахта", "копать", "добыча")
 async def cmd_mine(m: Message, args: list, u: sqlite3.Row):
     uid = u["id"]
-    if m.text and m.text.strip().lower().split()[0] in ("копать", "/копать"):
-        miner = mining_row(uid)
-        now = int(time.time())
-        if MINE_INTERVAL > 0 and miner["last_mine"] + MINE_INTERVAL > now:
-            await m.reply(f"⏳ Кирка остывает: ещё {miner['last_mine'] + MINE_INTERVAL - now} с")
+    first = (m.text or "").strip().lower().split()[0] if (m.text or "").strip() else ""
+    if first.partition("@")[0].lstrip("/") == "копать":  # быстрая добыча текстом «копать»
+        ok, result = perform_dig(uid)
+        if not ok:
+            await m.reply(result)
             return
-        lvl = mine_level(miner["xp"])
-        eligible = [o for o in ORES if o[3] <= lvl and o[3] <= miner["pickaxe"] * 2]
-        ore = random.choices(eligible, weights=[o[4] for o in eligible], k=1)[0]
-        qty = random.randint(1, 2 + min(miner["pickaxe"] // 2, 4))
-        xp_gain = random.randint(12, 20)
-        db.execute("UPDATE mining SET xp=xp+?, last_mine=? WHERE user_id=?", (xp_gain, now, uid))
-        db.execute(
-            "INSERT INTO ore_inventory(user_id,ore_id,amount) VALUES(?,?,?) "
-            "ON CONFLICT(user_id,ore_id) DO UPDATE SET amount=amount+excluded.amount",
-            (uid, ore[0], qty),
-        )
-        db.commit()
-        new_lvl = mine_level(miner["xp"] + xp_gain)
-        result = f"🎉 <b>Вы покопали!</b>\\n{ore[1]} × <b>{qty}</b>\\n⭐ Опыт: +{xp_gain}"
-        if new_lvl > lvl:
-            result += f"\\n🏆 Новый уровень шахтёра: {new_lvl}!"
         text, markup = mine_view(uid, result)
         await m.reply(text, reply_markup=markup)
         return
     text, markup = mine_view(uid)
     await m.reply(text, reply_markup=markup)
+
 
 async def cb_mine(c: CallbackQuery, p: list):
     uid, action = int(p[0]), p[1]
@@ -1036,26 +1133,13 @@ async def cb_mine(c: CallbackQuery, p: list):
     m = mining_row(uid)
     note = None
     alert = False
-    if action == "dig" and MINE_INTERVAL > 0:
-        wait = m["last_mine"] + MINE_INTERVAL - int(time.time())
-        if wait > 0:
-            await safe_answer(c, f"⏳ Кирка остывает: ещё {wait} с", True)
-            return
+    view = "shop" if action in ("shop", "upgrade", "drink") else "main"
     if action == "dig":
-        now = int(time.time())
-        lvl = mine_level(m["xp"])
-        eligible = [o for o in ORES if o[3] <= lvl and o[3] <= m["pickaxe"] * 2]
-        weights = [o[4] for o in eligible]
-        ore = random.choices(eligible, weights=weights, k=1)[0]
-        qty = random.randint(1, 2 + min(m["pickaxe"] // 2, 4))
-        xp_gain = random.randint(12, 20)
-        db.execute("UPDATE mining SET xp=xp+?, last_mine=? WHERE user_id=?", (xp_gain, now, uid))
-        db.execute("INSERT INTO ore_inventory(user_id,ore_id,amount) VALUES(?,?,?) ON CONFLICT(user_id,ore_id) DO UPDATE SET amount=amount+excluded.amount", (uid, ore[0], qty))
-        db.commit()
-        new_lvl = mine_level(m["xp"] + xp_gain)
-        note = f"🎉 <b>ДОБЫЧА УДАЛАСЬ!</b>\n{ore[1]} × <b>{qty}</b>\n⭐ Опыт: +{xp_gain}"
-        if new_lvl > lvl:
-            note += f"\n🏆 <b>Новый уровень шахтёра: {new_lvl}!</b>"
+        ok, result = perform_dig(uid)
+        if not ok:  # перезарядка или нет энергии — только всплывающая подсказка, экран не перерисовываем
+            await safe_answer(c, result, True)
+            return
+        note = result
     elif action == "sell":
         refresh_market()
         inv = db.execute("SELECT ore_id,amount FROM ore_inventory WHERE user_id=? AND amount>0", (uid,)).fetchall()
@@ -1078,6 +1162,19 @@ async def cb_mine(c: CallbackQuery, p: list):
             db.execute("UPDATE mining SET pickaxe=? WHERE user_id=?", (next_level, uid))
             db.commit()
             note = f"🪓 <b>КИРКА УЛУЧШЕНА!</b>\nНовый уровень: <b>{next_level}</b>\n👛 Остаток баланса: <b>{fmt(balance_of(uid))}</b> 💰"
+    elif action == "drink":
+        energy, _ = energy_state(uid)
+        if energy >= MINE_ENERGY_MAX:
+            note, alert = "Энергия и так полная — энергетик не нужен", True
+        elif not charge(uid, ENERGY_DRINK_COST):
+            note, alert = f"Не хватает денег. Нужно {fmt(ENERGY_DRINK_COST)} 💰", True
+        else:
+            db.execute("UPDATE mining SET energy=?, energy_ts=0 WHERE user_id=?", (MINE_ENERGY_MAX, uid))
+            db.commit()
+            note = (
+                f"🥤 <b>Энергетик выпит!</b> Энергия: {MINE_ENERGY_MAX}/{MINE_ENERGY_MAX}\n"
+                f"Потрачено: −{fmt(ENERGY_DRINK_COST)} 💰\n👛 Баланс: <b>{fmt(balance_of(uid))}</b> 💰"
+            )
     elif action == "market":
         refresh_market()
         lines = ["📈 <b>РЫНОК РУДЫ</b>", "Текущие цены за 1 штуку:", ""]
@@ -1085,10 +1182,18 @@ async def cb_mine(c: CallbackQuery, p: list):
             price = market_price(ore[0])
             lines.append(f"{ore[1]} — <b>{fmt(price)} 💰</b> за штуку · доступна с ур. {ore[3]}")
         lines.append("\nПродавайте руду, когда цена вас устраивает.")
-        await safe_edit(c.message, "\n".join(lines), kbd([[ ("⬅️ В шахту", f"mine:{uid}:menu") ]]))
+        await safe_edit(
+            c.message, "\n".join(lines), kbd([[("⬅️ В шахту", f"mine:{uid}:menu"), ("🏠 Меню", f"nav:{uid}:profile")]])
+        )
         await safe_answer(c)
         return
-    text, markup = mine_view(uid, notice=note or "")
+    if alert:  # ошибки — всплывающим окном, экран остаётся прежним
+        await safe_answer(c, note, True)
+        return
+    if view == "shop":
+        text, markup = mine_shop_view(uid, note or "")
+    else:
+        text, markup = mine_view(uid, notice=note or "")
     await safe_edit(c.message, text, markup)
     await safe_answer(c)
 
@@ -2541,36 +2646,4 @@ async def main() -> None:
         await restore_backup(bot)
         await bot.set_my_commands(
             [
-                BotCommand(command="balance", description="Профиль и главное меню"),
-                BotCommand(command="bonus", description="Ежедневный бонус"),
-                BotCommand(command="work", description="Работа с заданиями"),
-                BotCommand(command="mine", description="Шахта и рынок руды"),
-                BotCommand(command="crypto", description="Майнинг-ферма (BTC)"),
-                BotCommand(command="games", description="Меню игр"),
-                BotCommand(command="business", description="Бизнесы"),
-                BotCommand(command="collect", description="Собрать доход с бизнесов"),
-                BotCommand(command="aid", description="Пособие, если вы на нуле"),
-                BotCommand(command="promo", description="Активировать промокод"),
-                BotCommand(command="promocodes", description="Меню промокодов"),
-                BotCommand(command="casino", description="Слоты: /casino [ставка]"),
-                BotCommand(command="roulette", description="Рулетка"),
-                BotCommand(command="allin", description="Все или ничего"),
-                BotCommand(command="duel", description="Дуэль (ответом на сообщение)"),
-                BotCommand(command="pay", description="Перевод игроку"),
-                BotCommand(command="top", description="Топ игроков"),
-                BotCommand(command="menu", description="Кнопки быстрого доступа"),
-                BotCommand(command="help", description="Список команд"),
-            ]
-        )
-        external_url = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL", "")).strip()
-        if external_url:
-            await start_webhook(bot, external_url)
-        else:
-            logging.info("Публичный адрес не задан (WEBHOOK_URL / RENDER_EXTERNAL_URL) — запускаю polling")
-            await start_polling_mode(bot)
-    finally:
-        await bot.session.close()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+                BotCommand(command="balance", description="Пр
