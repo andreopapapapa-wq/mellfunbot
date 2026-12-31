@@ -99,6 +99,11 @@ ORES = [
     ("silver", "🥈 Серебро", 500, 5, 0.055),
     ("gold", "🥇 Золото", 1_100, 8, 0.025),
     ("ruby", "💎 Рубин", 2_700, 12, 0.012),
+    ("tin", "🔩 Олово", 175, 3, 0.065),
+    ("quartz", "🔮 Кварц", 380, 4, 0.04),
+    ("nickel", "🧲 Никель", 790, 6, 0.025),
+    ("platinum", "🪙 Платина", 1900, 10, 0.013),
+    ("sapphire", "🔷 Сапфир", 4200, 14, 0.006),
     ("diamond", "💠 Алмаз", 6_500, 16, 0.004),
 ]
 ORE_BY_ID = {o[0]: o for o in ORES}
@@ -151,6 +156,17 @@ BUSINESSES = [
     ("pharma", "💊 Фармацевтика", 300_000_000_000, 3_800_000_000),
     ("media", "📺 Медиахолдинг", 1_000_000_000_000, 12_600_000_000),
 ]
+BUSINESSES.extend([
+    ("tree", "🎄 Ёлочный базар", 10_000, 245),
+    ("pond", "🎣 Рыбный пруд", 45_000, 1100),
+    ("rink", "⛸ Каток", 125_000, 3200),
+    ("arcade", "🕹 Зал автоматов", 350_000, 9300),
+    ("quarry", "⛏ Рудник", 950_000, 26000),
+    ("resort", "🏂 Горный курорт", 2_500_000, 71000),
+    ("ocean", "🐋 Океанариум", 12_000_000, 280000),
+    ("park", "🎡 Парк аттракционов", 50_000_000, 930000),
+])
+BUSINESSES.sort(key=lambda item: item[2])
 BIZ_BY_ID = {b[0]: b for b in BUSINESSES}
 BIZ_ORDER = {b[0]: i for i, b in enumerate(BUSINESSES)}
 
@@ -168,6 +184,14 @@ db.execute("PRAGMA busy_timeout=5000")
 db.execute("PRAGMA journal_mode=WAL")
 
 SCHEMA = """
+    CREATE TABLE IF NOT EXISTS daily_tasks(
+        user_id INTEGER NOT NULL, task TEXT NOT NULL, day TEXT NOT NULL,
+        amount INTEGER NOT NULL, PRIMARY KEY(user_id,task)
+    );
+    CREATE TABLE IF NOT EXISTS arcade(
+        user_id INTEGER PRIMARY KEY, token TEXT NOT NULL, answer INTEGER NOT NULL,
+        mode TEXT NOT NULL, streak INTEGER NOT NULL DEFAULT 0, best INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS users(
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
@@ -571,6 +595,8 @@ def fmt_date(ts: int) -> str:
 
 def charge(uid: int, amount: int, sink: str = None) -> bool:
     """Атомарно списать amount. False, если не хватает денег. sink — для учёта «стоков» в админ-статистике."""
+    if not 0 < amount < 2**63:
+        return False
     cur = db.execute(
         "UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (amount, uid, amount)
     )
@@ -658,7 +684,7 @@ def lottery_pot_take(amount: int) -> int:
 
 def take_tax(kind: str, amount: int) -> int:
     """Считает налог с суммы и записывает его в учёт. Деньги изымаются из оборота (идут «в бюджет»)."""
-    tax = int(amount * tax_rate(kind))
+    tax = amount * tax_pct(kind) // 100
     if tax > 0:
         econ_add("tax_" + kind, tax)
         lottery_pot_add(tax)
@@ -820,20 +846,16 @@ def chunk(items: list, n: int) -> list:
 
 
 def parse_amount(text: str, balance: int):
-    """'500', '1.5к', '2кк', 'все' → число или None."""
-    s = text.lower().replace(",", ".").replace(" ", "")
+    """Каждая к/k сдвигает запятую на три знака. Не округляем дробные монеты."""
+    s = text.lower().replace(",", ".").replace(" ", "").replace("к", "k")
     if s in ("все", "всё", "all"):
-        return balance
-    mult = 1
-    if s.endswith(("кк", "kk")):
-        mult, s = 1_000_000, s[:-2]
-    elif s.endswith(("к", "k")):
-        mult, s = 1_000, s[:-1]
-    try:
-        value = int(float(s) * mult)
-    except (ValueError, OverflowError):
+        return balance if 0 <= balance < 2**63 else None
+    match = re.fullmatch(r"([0-9]{1,24})(?:\.([0-9]{1,18}))?(k{0,6})", s)
+    if not match:
         return None
-    return value if value > 0 else None
+    whole, fraction, suffix = match.groups("")
+    value, rest = divmod(int(whole + fraction) * 1000**len(suffix), 10**len(fraction))
+    return value if not rest and value < 2**63 else None
 
 
 def kbd(rows: list) -> InlineKeyboardMarkup:
@@ -866,13 +888,20 @@ SECTIONS = [
 ]
 
 
+def daily_label():
+    return "🎄 Ёлка желаний" if winter() else "📋 Задания"
+
+
 def menu_grid(uid: int) -> list:
-    """Главное меню с вкладками: «Заработок» и «Магазин» раскрываются отдельными экранами."""
     return [
-        [("💰 Заработок", f"nav:{uid}:earn"), ("🛍 Магазин", f"nav:{uid}:store")],
-        [("🏢 Бизнес", f"nav:{uid}:biz"), ("🏦 Банк", f"nav:{uid}:bank"), ("🏰 Кланы", f"nav:{uid}:clans")],
-        [("🎰 Игры", f"nav:{uid}:games"), ("🏆 Топ", f"nav:{uid}:top"), ("🎁 Бонус", f"nav:{uid}:bonus")],
-        [("🎟 Промокоды", f"nav:{uid}:promo"), ("🎭 Классы", f"nav:{uid}:classes"), ("ℹ️ О проекте", f"nav:{uid}:about")],
+        [(daily_label(), f"nav:{uid}:daily"), ("🎁 Бонус", f"nav:{uid}:bonus")],
+        [("💰 Заработок", f"nav:{uid}:earn"), ("🏢 Бизнес", f"nav:{uid}:biz")],
+        [("🎣 Рыбалка", f"nav:{uid}:fish"), ("⛏ Шахта", f"nav:{uid}:mine")],
+        [("🛍 Магазин", f"nav:{uid}:store"), ("📦 Кейсы", f"nav:{uid}:cases")],
+        [("🎮 Игры", f"nav:{uid}:games"), ("🕹 Аркада", f"nav:{uid}:arcade")],
+        [("🏦 Банк", f"nav:{uid}:bank"), ("🏰 Кланы", f"nav:{uid}:clans"), ("🏆 Топ", f"nav:{uid}:top")],
+        [("🎟 Промокоды", f"nav:{uid}:promo"), ("🎭 Классы", f"nav:{uid}:classes")],
+        [("ℹ️ О проекте", f"nav:{uid}:about"), ("❓ Помощь", f"help:{uid}:start")],
     ]
 
 
@@ -905,8 +934,10 @@ def nav_rows(uid: int) -> list:
 async def safe_edit(msg: Message, text: str, markup=None) -> None:
     try:
         await msg.edit_text(text, reply_markup=markup)
-    except TelegramBadRequest:
-        pass
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            logging.warning("Не удалось обновить меню: %s", exc)
+            await msg.answer(text, reply_markup=markup)
 
 
 async def safe_answer(c: CallbackQuery, text=None, alert: bool = False) -> None:
@@ -2280,11 +2311,13 @@ def claim_bonus(u: sqlite3.Row):
     cont = u["last_bonus"] and now - u["last_bonus"] <= 2 * BONUS_COOLDOWN
     streak = u["streak"] + 1 if cont else 1
     amount = random.randint(300, 700) + (level_of(u["xp"]) - 1) * 50 + (min(streak, 7) - 1) * 100
-    db.execute(
-        "UPDATE users SET balance=balance+?, last_bonus=?, streak=? WHERE id=?",
-        (amount, now, streak, u["id"]),
+    cur = db.execute(
+        "UPDATE users SET balance=balance+?, last_bonus=?, streak=? WHERE id=? AND last_bonus<=?",
+        (amount, now, streak, u["id"], now - BONUS_COOLDOWN),
     )
     db.commit()
+    if not cur.rowcount:
+        return False, "🎁 Бонус уже получен."
     tail = " (максимум серии — 7 дней)" if streak >= 7 else " Заходите каждый день — бонус растёт!"
     return True, f"🎁 Бонус: +{fmt(amount)} 💰\n🔥 Серия: {streak} дн.{tail}"
 
@@ -2375,6 +2408,7 @@ def create_promo(code: str, reward: int, max_uses: int, hours: float):
 
 # Тексты кнопок нижней клавиатуры (срабатывают всегда) ...
 MENU_BUTTONS = {
+    "🎄 ёлка желаний": "daily", "📋 задания": "daily", "🕹 аркада": "arcade",
     "👤 профиль": "balance",
     "💰 заработок": "earn_menu",
     "🛍 магазин": "store_menu",
@@ -2387,6 +2421,7 @@ MENU_BUTTONS = {
     "❓ помощь": "help",
     "🎟 промокоды": "promo_menu",
     "⬅️ главное меню": "menu",
+    "🎣 рыбалка": "fish",
     "💼 работа": "work",
     "⛏ шахта": "mine",
     "🏭 фабрика": "factory",
@@ -2431,6 +2466,7 @@ def menu_button_cmd(text: str):
 MENU_NORM = {_norm_btn(k): v for k, v in MENU_BUTTONS.items()}
 MENU_TEXT_ONLY = {_strip_lead(_norm_btn(k)): v for k, v in MENU_BUTTONS.items()}
 PLAIN_ALIASES = {
+    "новый год": "daily", "ёлка желаний": "daily", "новогодний кейс": "cases",
     "мой профиль": "balance", "мой бизнес": "business",
     "биткоин": "crypto", "биткоины": "crypto", "биткойн": "crypto", "биткойны": "crypto",
     "btc": "crypto", "дать": "pay", "копать": "mine", "банк": "bank", "вклады": "bank", "кланы": "clans", "клан": "clan", "война": "war", "войны": "war",
@@ -2443,6 +2479,7 @@ def main_keyboard() -> ReplyKeyboardMarkup:
     """Компактное главное меню: тематические вкладки вместо длинного списка."""
     return ReplyKeyboardMarkup(
         keyboard=[
+            [KeyboardButton(text=daily_label()), KeyboardButton(text="🕹 Аркада")],
             [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💰 Заработок"), KeyboardButton(text="🛍 Магазин")],
             [KeyboardButton(text="🏢 Бизнесы"), KeyboardButton(text="🏦 Банк"), KeyboardButton(text="🏰 Кланы")],
             [KeyboardButton(text="🎰 Игры"), KeyboardButton(text="🎁 Бонус"), KeyboardButton(text="🏆 Топ")],
@@ -2458,6 +2495,7 @@ def earn_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="💼 Работа"), KeyboardButton(text="⛏ Шахта")],
             [KeyboardButton(text="🏭 Фабрика"), KeyboardButton(text="₿ Майнинг")],
+            [KeyboardButton(text="🎣 Рыбалка"), KeyboardButton(text=daily_label())],
             [KeyboardButton(text="⬅️ Главное меню")],
         ], resize_keyboard=True, is_persistent=True,
     )
@@ -2484,6 +2522,7 @@ def help_text(key: str) -> str:
     if key == "earn":
         return (
             "💰 <b>ЗАРАБОТОК</b>\n\n"
+            f"🎣 /fish — {len(FISH_SPECIES)} видов в коллекции. Для редких нужны и удочка, и наживка. Первый набор бесплатный.\n\n"
             f"💼 <b>Работа</b> — жмёте профессию и получаете оплату. Пауза между сменами {WORK_COOLDOWN} с, "
             f"за смену +{WORK_XP} XP. Новые профессии открываются с ростом уровня (до {MAX_LEVEL}), "
             f"высшая — {jobs_top[1]} ({fmt(jobs_top[3][0])}–{fmt(jobs_top[3][1])} за смену).\n\n"
@@ -2507,7 +2546,7 @@ def help_text(key: str) -> str:
             f"{fmt_short(min(x[3] for x in LUXURY_ITEMS))} до {fmt_short(max(x[3] for x in LUXURY_ITEMS))}. "
             "Каждый предмет покупается один раз, коллекция видна в профиле (/имущество).\n\n"
             "🍸 <b>Бар</b> — пиво, виски, шампанское и вино за миллион. Можно поговорить с барменом Максом: он отвечает на любые вопросы коротко и ясно, а по просьбе расскажет историю или анекдот. /bar\n\n"
-            "📦 <b>Кейсы</b> — " + ", ".join(f"{v[0]} {fmt_short(v[1])}" for v in CASES.values()) +
+            "📦 <b>Кейсы</b> — " + ", ".join(f"{v[0]} {fmt_short(v[1])}" for v in available_cases().values()) +
             f". Выпадают деньги или рейтинг; 1 ед. рейтинга продаётся за {fmt(RATING_SELL_PRICE)} 💰."
         )
     if key == "bizbank":
@@ -2516,7 +2555,7 @@ def help_text(key: str) -> str:
             f"🏢 <b>Бизнесы</b> — от {BUSINESSES[0][1]} ({fmt_short(BUSINESSES[0][2])}) до {BUSINESSES[-1][1]} ({fmt_short(BUSINESSES[-1][2])}). "
             f"Приносят доход каждый час, улучшаются до {MAX_BIZ_LEVEL} уровня. Доход копится до {BIZ_BASE_HOURS} ч, "
             f"с менеджером — до {BIZ_MANAGER_HOURS} ч. Забирайте кнопкой или /collect. "
-            f"Налог {tax_pct("biz")}% удерживается при сборе.\n\n"
+            f"Налог {tax_pct('biz')}% удерживается при сборе.\n\n"
             "🏦 <b>Банк</b> — вклад на 1 час: " + bank_terms_text() + f". Всего во вкладах не больше {fmt(BANK_MAX_TOTAL)}. "
             "Откройте банк и просто введите сумму или напишите <code>/deposit сумма</code>. Забрать можно через час (налог с прибыли показан в банке).\n\n"
             f"🎭 <b>Классы</b> (/classes) — бонусы: Работяга +5% к работе, Шахтёр +20% опыта в шахте, Предприниматель +10% к бизнесу, "
@@ -2544,8 +2583,8 @@ def help_text(key: str) -> str:
         )
     if key == "games":
         return (
-            "🎰 <b>ИГРЫ</b>\n\n"
-            f"Минимальная ставка {MIN_BET}. Ставку можно писать так: 500, 2к, 1.5к, 1кк, все.\n\n"
+            "🎰 <b>ИГРЫ</b>\n\n🕹 /arcade — примеры и поиск предметов без ставок.\n"
+            f"Минимальная ставка {MIN_BET}. Ставку можно писать так: 500, 2к, 1,5к, 1кк, 1ккк, 1кккк, все. Можно писать и k.\n\n"
             "🎰 <code>/casino ставка</code> — слоты.\n"
             "🎡 <code>/roulette ставка красное|чёрное|0-36</code> — рулетка.\n"
             f"🎲 <code>/allin</code> — всё или ничего: шанс {int(ALLIN_WIN_CHANCE * 100)}%, выигрыш x2 (от {ALLIN_MIN_BALANCE} 💰).\n"
@@ -2593,7 +2632,9 @@ def help_text(key: str) -> str:
             "/tax — налоги; кнопка «🤖 Умные налоги» подстраивает их сама"
         )
     return (
-        "🎮 <b>ИГРОВОЙ БОТ</b>\n\n"
+        ("🎄 <b>С Новым годом!</b>\nДо 15 января · ёлочный базар и новогодний кейс.\n" if winter() else "🎮 <b>ИГРОВОЙ БОТ</b>\n") +
+        "🎁 /daily — задания и бесплатный кейс · /arcade — игры без ставок.\n"
+        "💸 1к = 1 000 · 1кк = миллион · 1ккк = миллиард · 1кккк = триллион.\n\n"
         f"Вы стартуете с {fmt(START_BALANCE)} 💰. Зарабатывайте, вкладывайте, воюйте кланами и становитесь богатейшим.\n\n"
         "<b>Как начать:</b>\n"
         "1. «💰 Заработок» → 💼 Работа: жмите профессию и получайте деньги и опыт.\n"
@@ -2603,7 +2644,7 @@ def help_text(key: str) -> str:
         "<b>Кнопки внизу</b> — быстрый доступ: «Заработок» (работа, шахта, фабрика, майнинг) и «Магазин» (магазин, оружие, роскошь, кейсы). "
         "Вернуться — «⬅️ Главное меню». Если кнопок нет — /menu.\n"
         "Профиль и инлайн-меню — /balance.\n\n"
-        "Выберите раздел справки 👇"
+        "Все разделы справки — /help."
     )
 
 
@@ -2611,7 +2652,7 @@ def help_markup(uid: int, current: str = "start", admin: bool = False):
     rows = chunk([((f"• {t}" if k == current else t), f"help:{uid}:{k}") for k, t in HELP_SECTIONS], 2)
     if admin:
         rows.append([(("• 🛠 Админ" if current == "admin" else "🛠 Админ"), f"help:{uid}:admin")])
-    return kbd(rows)
+    return kbd(rows + nav_rows(uid))
 
 
 async def cb_help(c: CallbackQuery, p: list):
@@ -2647,7 +2688,8 @@ async def cmd_start(m: Message, args: list, u: sqlite3.Row):
     uid = u["id"]
     if m.chat.type == "private":
         await m.reply(help_text("start"), reply_markup=main_keyboard())
-        await m.answer("📖 Подробная справка по разделам:", reply_markup=help_markup(uid, "start", uid in ADMIN_IDS))
+        text, markup = profile_view(u)
+        await m.answer(text, reply_markup=markup)
     else:
         await m.reply(help_text("start"), reply_markup=help_markup(uid, "start", uid in ADMIN_IDS))
 
@@ -2662,7 +2704,7 @@ async def cmd_help(m: Message, args: list, u: sqlite3.Row):
 async def cmd_earn_menu(m: Message, args: list, u: sqlite3.Row):
     await m.reply(
         "💰 <b>ЗАРАБОТОК</b>\n\nВыберите способ заработка:",
-        reply_markup=earn_keyboard(),
+        reply_markup=earn_keyboard() if m.chat.type == "private" else earn_view(u)[1],
     )
 
 
@@ -2670,13 +2712,16 @@ async def cmd_earn_menu(m: Message, args: list, u: sqlite3.Row):
 async def cmd_store_menu(m: Message, args: list, u: sqlite3.Row):
     await m.reply(
         "🛍 <b>МАГАЗИН</b>\n\nВыберите нужный раздел:",
-        reply_markup=store_keyboard(),
+        reply_markup=store_keyboard() if m.chat.type == "private" else store_view(u)[1],
     )
 
 
 @command("menu", "меню", "кнопки")
 async def cmd_menu(m: Message, args: list, u: sqlite3.Row):
-    await m.reply("Меню включено 👇", reply_markup=main_keyboard())
+    if m.chat.type == "private":
+        await m.reply("Выберите раздел 👇", reply_markup=main_keyboard())
+    text, markup = profile_view(u)
+    await m.reply(text, reply_markup=markup)
 
 
 @command("id")
@@ -2801,6 +2846,8 @@ def profile_view(u: sqlite3.Row, viewer_uid: int = None):
         f"⭐ Уровень: {lvl}",
         f"🏡 Имущество: {len(luxury_owned(uid))} предметов",
     ]
+    if winter():
+        lines.insert(0, "🎄 <b>Зимний сезон</b> · до 15 января")
     lines.append(f"🎲 Всего сыграно игр: {games}")
     lines.extend(["", "📅 Дата регистрации:", fmt_date(u["created"])])
     if viewer_uid is not None and viewer_uid != uid:
@@ -2873,6 +2920,9 @@ async def cmd_inventory(m: Message, args: list, u: sqlite3.Row):
 
 # ───────────────────────── Фабрика и заказы ─────────────────────────
 FACTORY_RECIPES = [
+    ("bronze", "🔔 Бронзовые колокольчики", {"tin": 2, "copper": 4}),
+    ("clock", "⏰ Кварцевые часы", {"quartz": 2, "nickel": 1}),
+    ("star", "🌟 Ледяная звезда", {"platinum": 1, "sapphire": 1}),
     ("bricks", "🧱 Кирпичная партия", {"stone": 8, "coal": 3}),
     ("cables", "🔌 Электрокабели", {"copper": 5, "coal": 4}),
     ("tools", "🛠 Набор инструментов", {"iron": 4, "stone": 5}),
@@ -2886,7 +2936,8 @@ FACTORY_RECIPES = [
 def factory_daily_orders():
     day = time.strftime("%Y-%m-%d", time.gmtime())
     rng = random.Random(day + "chillgame-factory")
-    chosen = rng.sample(FACTORY_RECIPES, 4)
+    starter = rng.choice([r for r in FACTORY_RECIPES if set(r[2]) <= {"stone", "coal", "copper"}])
+    chosen = [starter] + rng.sample([r for r in FACTORY_RECIPES if r != starter], 3)
     return [(i, recipe) for i, recipe in enumerate(chosen)]
 
 
@@ -2898,7 +2949,7 @@ def factory_order_value(recipe):
 
 def factory_view(uid: int, notice: str = ""):
     inv = {r["ore_id"]: r["amount"] for r in db.execute("SELECT ore_id,amount FROM ore_inventory WHERE user_id=?", (uid,)).fetchall()}
-    lines = ["🏭 <b>ФАБРИКА — ЗАКАЗЫ</b>"]
+    lines = ["🏭 <b>Мастерская подарков</b> ❄️" if winter() else "🏭 <b>Заказы фабрики</b>"]
     if notice:
         lines += ["", notice]
     lines += ["", "Сдавайте руду партиями: выплата на <b>45% выше</b>, чем при продаже этих ресурсов по отдельности.", "Заказы обновляются каждый день.", ""]
@@ -2917,7 +2968,7 @@ def factory_view(uid: int, notice: str = ""):
         lines.append(f"<b>{idx+1}. {title}</b>")
         lines.append("  " + " · ".join(need))
         lines.append(f"  Награда: <b>{fmt(reward)} 💰</b>{pot_tag(uid, 'money')}" + (" · ✅ готово" if ready else " · ⏳ не хватает ресурсов"))
-        rows.append([(f"📦 Выполнить №{idx+1}" if ready else f"🔒 Заказ №{idx+1}", f"factory:{uid}:order:{idx}")])
+        rows.append([(f"📦 Выполнить №{idx+1}" if ready else f"🔒 Заказ №{idx+1}", f"factory:{uid}:order:{idx}:{rid}")])
     rows += [[("🎒 Инвентарь", f"nav:{uid}:mine"), ("🏠 Меню", f"nav:{uid}:profile")]]
     return "\n".join(lines), kbd(rows)
 
@@ -2937,11 +2988,12 @@ async def cb_factory(c: CallbackQuery, p: list):
     if action == "order":
         idx = int(p[2])
         orders = factory_daily_orders()
-        if not 0 <= idx < len(orders):
+        if not 0 <= idx < len(orders) or len(p) < 4 or p[3] != orders[idx][1][0]:
             note, alert = "Этот заказ уже недоступен", True
         else:
             _, recipe = orders[idx]
             _, title, req = recipe
+            reward = int(factory_order_value(recipe) * potion_multiplier(uid, "money"))
             with db:
                 for ore_id, qty in req.items():
                     row = db.execute("SELECT amount FROM ore_inventory WHERE user_id=? AND ore_id=?", (uid, ore_id)).fetchone()
@@ -2951,7 +3003,6 @@ async def cb_factory(c: CallbackQuery, p: list):
                 if not alert:
                     for ore_id, qty in req.items():
                         db.execute("UPDATE ore_inventory SET amount=amount-? WHERE user_id=? AND ore_id=?", (qty, uid, ore_id))
-                    reward = int(factory_order_value(recipe) * potion_multiplier(uid, "money"))
                     db.execute("UPDATE users SET balance=balance+? WHERE id=?", (reward, uid))
             if not alert:
                 note = f"✅ Заказ «{title}» выполнен!\n💰 Получено: +{fmt(reward)}{pot_tag(uid, 'money')}\nЭто на 45% выгоднее продажи этой руды отдельно."
@@ -3111,7 +3162,7 @@ async def cmd_give(m: Message, args: list, u: sqlite3.Row):
     if u["id"] not in ADMIN_IDS or not args:
         return
     amount = parse_amount(args[0], 0)
-    if amount is None or amount > MAX_MONEY:
+    if not amount or amount > MAX_MONEY:
         return
     target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
     t = get_user(target.id, target.full_name)
@@ -3424,6 +3475,8 @@ def do_work(u: sqlite3.Row, idx: int):
         "WHERE id=? AND last_work<=?",
         (pay, xp, now, uid, now - WORK_COOLDOWN),
     )
+    if cur.rowcount == 1:
+        task_tick(uid, "work")
     db.commit()
     if cur.rowcount != 1:
         fresh = db.execute("SELECT last_work FROM users WHERE id=?", (uid,)).fetchone()
@@ -3567,6 +3620,7 @@ def perform_dig(uid: int):
         "ON CONFLICT(user_id,ore_id) DO UPDATE SET amount=amount+excluded.amount",
         (uid, ore[0], qty),
     )
+    task_tick(uid, "mine")
     db.commit()
     add_clan_war_points(uid, "mine")
     new_lvl = mine_level(m["xp"] + xp_gain)
@@ -3592,7 +3646,7 @@ def mine_view(uid: int, notice: str = ""):
         (uid,),
     ).fetchall()
     total_value = sum(r["amount"] * market_price(r["ore_id"]) for r in inv)
-    lines = ["⛏ <b>ШАХТА</b>"]
+    lines = ["⛏ <b>Ледяная шахта</b> ❄️" if winter() else "⛏ <b>Шахта</b>"]
     if notice:
         lines.extend(["", notice])
     lines.extend([
@@ -3756,13 +3810,14 @@ async def cb_mine(c: CallbackQuery, p: list):
 
 # ───────────────────────── Кейсы и рейтинг ─────────────────────────
 CASES = {
+    "winter": ("🎄 Новогодний кейс", 15_000, [("cash", 5_000, 24_000, 70), ("rating", 2, 5, 30)]),
     "basic": ("📦 Обычный кейс", 5_000, [("cash", 2_000, 8_000, 65), ("rating", 1, 3, 35)]),
     "rare": ("💎 Редкий кейс", 25_000, [("cash", 10_000, 40_000, 55), ("rating", 2, 5, 45)]),
     "epic": ("👑 Эпический кейс", 100_000, [("cash", 50_000, 180_000, 45), ("rating", 5, 12, 55)]),
 }
 RATING_SELL_PRICE = 2_000
 
-CASE_ALIASES = {"basic": ("обычный", "обычного", "базовый", "1", "basic"), "rare": ("редкий", "редкого", "2", "rare"),
+CASE_ALIASES = {"winter": ("новогодний", "новогоднего", "нг", "winter", "4"), "basic": ("обычный", "обычного", "базовый", "1", "basic"), "rare": ("редкий", "редкого", "2", "rare"),
                 "epic": ("эпический", "эпического", "эпик", "3", "epic")}
 
 
@@ -3770,15 +3825,20 @@ def _k(n: int) -> str:
     return f"{n // 1000}к" if n % 1000 == 0 else fmt(n)
 
 
+def available_cases():
+    return {key: value for key, value in CASES.items() if key != "winter" or winter()}
+
+
 def cases_view(u: sqlite3.Row, notice: str = ""):
     uid = u["id"]
     owned = db.execute("SELECT rating,amount FROM player_ratings WHERE user_id=? AND amount>0 ORDER BY rating DESC", (uid,)).fetchall()
     total_rating = sum(r["rating"] * r["amount"] for r in owned)
-    lines = ["📦 <b>КЕЙСЫ</b>"]
+    lines = ["🎄 <b>Подарки под ёлкой</b>" if winter() else "📦 <b>Кейсы</b>"]
     if notice:
         lines.extend(["", notice])
     lines.extend(["", f"👛 Баланс: <b>{fmt(balance_of(uid))}</b>", ""])
-    for key, (title, cost, outcomes) in CASES.items():
+    catalog = available_cases()
+    for key, (title, cost, outcomes) in catalog.items():
         cash = next(o for o in outcomes if o[0] == "cash")
         rat = next(o for o in outcomes if o[0] == "rating")
         lines.append(f"{title} — <b>{fmt(cost)}</b>\n   💰 {_k(cash[1])}–{_k(cash[2])}  или  ⭐ рейтинг {rat[1]}–{rat[2]}")
@@ -3788,32 +3848,50 @@ def cases_view(u: sqlite3.Row, notice: str = ""):
         lines.append("   " + ", ".join(f"{r['rating']}×{r['amount']}" for r in owned))
     else:
         lines.append(f"⭐ Рейтинга пока нет. 1 ед. продаётся за {fmt(RATING_SELL_PRICE)} 💰")
-    rows = [[(f"{title} · {fmt(cost)}", f"case:{uid}:open:{key}")] for key, (title, cost, _) in CASES.items()]
+    rows = [[(f"{title} · {fmt(cost)}", f"case:{uid}:open:{key}")] for key, (title, cost, _) in catalog.items()]
+    rows.append([("🎁 Бесплатный кейс за задания", f"nav:{uid}:daily")])
     if total_rating:
         rows.append([(f"💰 Продать рейтинг · {fmt(total_rating * RATING_SELL_PRICE)}", f"case:{uid}:sell")])
     return "\n".join(lines), kbd(rows + nav_rows(uid))
 
 
-def open_case(uid: int, key: str):
-    """→ (успех, текст)."""
-    if key not in CASES:
-        return False, "Такого кейса нет"
+def open_case(uid: int, key: str, *, gift_day=None):
+    if key not in available_cases():
+        return False, "Кейс недоступен. Новогодний сезон с 1 декабря по 15 января."
     title, cost, outcomes = CASES[key]
-    if not charge(uid, cost, "case"):
-        return False, f"Не хватает денег. Нужно {fmt(cost)} 💰"
-    kind, lo, hi, _ = random.choices(outcomes, weights=[x[3] for x in outcomes], k=1)[0]
-    if kind == "cash":
+    with db:
+        if gift_day is not None:
+            if gift_day != game_day() or key != ("winter" if winter(gift_day) else "basic"):
+                return False, "Задания обновились."
+            progress = task_progress(uid, gift_day)
+            if any(progress.get(k, 0) < goal for k, (_, goal) in TASKS.items()):
+                return False, "Сначала выполните задания."
+            cur = db.execute("""INSERT INTO daily_tasks(user_id,task,day,amount) VALUES(?,'claimed',?,1)
+                ON CONFLICT(user_id,task) DO UPDATE SET day=excluded.day WHERE day!=excluded.day""", (uid, gift_day))
+            if not cur.rowcount:
+                return False, "Подарок уже получен."
+            cost = 0
+        elif not db.execute("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?",
+                            (cost, uid, cost)).rowcount:
+            return False, f"Не хватает денег. Нужно {fmt(cost)} 💰"
+        kind, lo, hi, _ = random.choices(outcomes, weights=[x[3] for x in outcomes], k=1)[0]
         reward = random.randint(lo, hi)
-        if player_class(uid) == "lucky":
-            reward = int(reward * 1.10)
-        change_balance(uid, reward)
+        if kind == "cash":
+            if player_class(uid) == "lucky":
+                reward = reward * 110 // 100
+            db.execute("UPDATE users SET balance=balance+? WHERE id=?", (reward, uid))
+            diff = reward - cost
+            result = f"💰 Выпало <b>+{fmt(reward)}</b>"
+            if cost:
+                result += f" · итог {'+' if diff >= 0 else '−'}{fmt(abs(diff))}"
+        else:
+            db.execute("""INSERT INTO player_ratings(user_id,rating,amount) VALUES(?,?,1)
+                          ON CONFLICT(user_id,rating) DO UPDATE SET amount=amount+1""", (uid, reward))
+            result = f"⭐ Рейтинг <b>+{reward}</b> · базовая цена продажи {fmt(reward * RATING_SELL_PRICE)} 💰"
+    econ_add("sink_case", cost)
+    if kind == "cash":
         econ_add("case_win", reward)
-        diff = reward - cost
-        return True, f"🎉 {title}\n💰 Выпало <b>+{fmt(reward)}</b> ({'+' if diff >= 0 else '−'}{fmt(abs(diff))} к цене кейса)"
-    rating = random.randint(lo, hi)
-    db.execute("INSERT INTO player_ratings(user_id,rating,amount) VALUES(?,?,1) ON CONFLICT(user_id,rating) DO UPDATE SET amount=amount+1", (uid, rating))
-    db.commit()
-    return True, f"🎉 {title}\n⭐ Выпал рейтинг <b>{rating}</b> — его можно продать за {fmt(rating * RATING_SELL_PRICE)} 💰"
+    return True, f"🎉 {title}\n{result}"
 
 
 def sell_rating(uid: int):
@@ -3832,6 +3910,8 @@ def sell_rating(uid: int):
 async def cmd_cases(m: Message, args: list, u: sqlite3.Row):
     uid = u["id"]
     note = ""
+    if args and args[0].lower() in CASE_ALIASES["winter"]:
+        args = ["открыть", *args]
     if args and args[0].lower() in ("открыть", "открой", "купить", "open"):
         word = args[1].lower() if len(args) > 1 else ""
         key = next((k for k, names in CASE_ALIASES.items() if word in names), None)
@@ -4346,7 +4426,7 @@ def games_view(u: sqlite3.Row):
     uid = u["id"]
     text = (
         f"🎮 <b>Игры</b>\n💰 Баланс: <b>{fmt(u['balance'])}</b>\n\n"
-        "🎰 Слоты — до x2 (пара x1.25, три в ряд x1.75, три семёрки x2)\n🎡 Рулетка — красное/чёрное x2 (зеро — проигрыш)\n"
+        "🎰 Слоты — до x2 (пара x1.25, три в ряд x1.75, три семёрки x2)\n🎡 Рулетка — цвет x2 · точное число x36 через /roulette 100 7\n"
         f"🎲 Кубик — чётное/нечётное x{DICE_PAYOUT:g}\n"
         f"💥 Все или ничего — шанс {int(ALLIN_WIN_CHANCE * 100)}%, выигрыш x2\n"
         "⚔️ Дуэль — на ставку против другого игрока"
@@ -4355,6 +4435,7 @@ def games_view(u: sqlite3.Row):
         [("🎰 Слоты", f"g:{uid}:slots"), ("🎡 Рулетка", f"g:{uid}:roul")],
         [("🎲 Кубик", f"g:{uid}:dice"), ("💥 Все или ничего", f"g:{uid}:allin")],
         [("⚔️ Дуэль", f"g:{uid}:duel")],
+        [("🕹 Аркада без ставок", f"nav:{uid}:arcade")],
     ]
     return text, kbd(rows + nav_rows(uid))
 
@@ -4413,12 +4494,16 @@ async def cmd_casino(m: Message, args: list, u: sqlite3.Row):
 
 def roulette_play(uid: int, bet: int, kind: str, number):
     """→ текст результата или None, если не хватило денег."""
+    if kind == "number" and bet > (2**63 - 1 - balance_of(uid)) // 35:
+        return "Ставка слишком велика для выплаты x36."
     if not charge(uid, bet):
         return None
     bump_games(uid)
-    spin = 0 if random.random() < ROULETTE_HOUSE else random.randint(0, 36)   # «зеро казино»: лишние 7% в пользу заведения
+    spin = 0 if kind != "number" and random.random() < ROULETTE_HOUSE else random.randint(0, 36)   # «зеро казино»: лишние 7% в пользу заведения
     color = "🟢" if spin == 0 else ("🔴" if spin in RED_NUMBERS else "⚫")
-    if kind == "red":
+    if kind == "number":
+        win = bet * 36 if spin == number else 0
+    elif kind == "red":
         win = bet * 2 if color == "🔴" else 0
     else:
         win = bet * 2 if color == "⚫" else 0
@@ -4796,7 +4881,7 @@ async def cmd_deposit(m: Message, args: list, u: sqlite3.Row):
             await m.reply("Формат: <code>депозит снять сумма</code>. Снять можно только созревшие вклады.")
             return
         amount = parse_amount(args[1], 0)
-        if amount is None:
+        if not amount:
             await m.reply("Укажите сумму, например: <code>депозит снять 10к</code>.")
             return
         now = int(time.time())
@@ -4990,10 +5075,10 @@ def biz_main_view(u: sqlite3.Row):
     lines = [
         "🏢 <b>Мои бизнесы</b>",
         f"💰 Баланс: <b>{fmt(u['balance'])}</b>",
-        f"📊 Владение: <b>{len(rows)}/{len(BUSINESSES)}</b>",
+        f"📊 Владение: <b>{len(rows)}/{len(BUSINESSES) - int(not winter() and not get_biz(uid, 'tree'))}</b>",
     ]
     if rows:
-        lines.append(f"📈 Доход: {fmt(income)}/ч · 🧾 налог {tax_pct("biz")}% удерживается при сборе")
+        lines.append(f"📈 Доход: {fmt(income)}/ч · 🧾 налог {tax_pct('biz')}% удерживается при сборе")
         lines.append(f"📦 Накоплено: <b>{fmt(net)}</b> 💰 (после налога)\n")
         for r in rows:
             title = BIZ_BY_ID[r["biz_id"]][1]
@@ -5016,15 +5101,16 @@ BIZ_SHOP_PAGE = 5
 def biz_shop_view(u: sqlite3.Row, page: int = 0):
     uid = u["id"]
     owned_ids = {r["biz_id"] for r in biz_rows(uid)}
-    avail = [b for b in BUSINESSES if b[0] not in owned_ids]
+    avail = [b for b in BUSINESSES if b[0] not in owned_ids and (b[0] != "tree" or winter())]
     lines = ["🛒 <b>Магазин бизнесов</b>", f"💰 Баланс: <b>{fmt_money(u['balance'])}</b>", ""]
     keys = []
     pages = max(1, -(-len(avail) // BIZ_SHOP_PAGE))
     page = max(0, min(page, pages - 1))
     for bid, title, price, inc in avail[page * BIZ_SHOP_PAGE:(page + 1) * BIZ_SHOP_PAGE]:
         per_hour = inc * BIZ_INCOME_MULT
-        payback = price / (per_hour * (1 - tax_rate("biz")))
-        lines.append(f"{title} — <b>{fmt_money(price)}</b> · {fmt_short(per_hour)}/ч · окупается ~{payback:.0f} ч")
+        net = per_hour * (1 - tax_rate("biz"))
+        payback = f"окупается ~{price / net:.0f} ч" if net else "нет дохода после налога"
+        lines.append(f"{title} — <b>{fmt_money(price)}</b> · {fmt_short(per_hour)}/ч · {payback}")
         keys.append([(f"🛒 {title} · {fmt_short(price)}", f"biz:{uid}:buy:{bid}")])
     if pages > 1:
         lines.append(f"\n<i>Страница {page + 1} из {pages}</i>")
@@ -5054,7 +5140,7 @@ def biz_card_view(u: sqlite3.Row, bid: str):
     lines = [
         f"{title} · уровень {lvl}/{MAX_BIZ_LEVEL}",
         f"💰 Баланс: <b>{fmt(u['balance'])}</b>\n",
-        f"📈 Доход: {fmt(hourly(row))}/ч (налог {tax_pct("biz")}%)",
+        f"📈 Доход: {fmt(hourly(row))}/ч (налог {tax_pct('biz')}%)",
         f"📦 Накоплено: <b>{fmt(net)}</b> (налог {fmt(tax)})\n   {storage_bar(row, now)}",
         f"🧑‍💼 Менеджер: {'нанят — копит до ' + str(BIZ_MANAGER_HOURS) + ' ч' if row['manager'] else 'нет — копит до ' + str(BIZ_BASE_HOURS) + ' ч'}",
     ]
@@ -5461,7 +5547,7 @@ async def on_text(m: Message):
             bank_waiting.pop(uid, None)
         else:
             get_user(uid, m.from_user.full_name)
-            amount = parse_amount(text, balance_of(uid)) if (text[:1].isdigit() or low in ("все", "всё")) else None
+            amount = parse_amount(text, balance_of(uid)) if (text[:1].isdigit() or low in ("все", "всё", "all")) else None
             if amount is None:
                 bank_waiting.pop(uid, None)  # обычная болтовня — выходим из режима ввода
             else:
@@ -5615,6 +5701,14 @@ FISH_COOLDOWN = 30          # секунд между забросами
 FISH_SACK_MAX = 300         # столько неподанного улова помещается в садок
 # (id, название, мин кг, макс кг, цена за кг, нужная удочка, вес в розыгрыше, k — длина = k·∛кг см)
 _FISH_RAW = [
+    ("ryapushka", "Ряпушка", 0.03, 0.4, 370, 1, 13, 31),
+    ("sig", "Сиг", 0.3, 4, 690, 2, 7, 40),
+    ("omul", "Байкальский омуль", 0.2, 3, 1950, 3, 5, 39),
+    ("golets", "Арктический голец", 1, 16, 2150, 4, 4, 44),
+    ("nerka", "Нерка", 2, 9, 4600, 5, 3, 46),
+    ("chinook", "Чавыча", 4, 53, 5300, 6, 2, 43),
+    ("sailfish", "Парусник", 25, 100, 6700, 7, 1, 66),
+    ("oarfish", "Сельдяной король", 35, 260, 8500, 8, 0.5, 155),
     ("ukleyka", "Уклейка", 0.02, 0.12, 320, 1, 30, 33), ("plotva", "Плотва", 0.05, 0.9, 280, 1, 28, 30),
     ("okun", "Окунь", 0.1, 2.0, 320, 1, 22, 31), ("karas", "Карась", 0.1, 2.5, 280, 1, 22, 33),
     ("ersh", "Ёрш", 0.02, 0.2, 380, 1, 20, 26), ("peskar", "Пескарь", 0.01, 0.12, 430, 1, 18, 28),
@@ -5638,6 +5732,7 @@ _SHARK_RAW = [
     ("hammer", "Акула-молот", 80, 500, 10270, 7, 1, 58), ("bull", "Бычья акула", 80, 320, 11640, 7, 0.8, 50),
     ("white", "Большая белая акула", 200, 1100, 2090, 8, 0.6, 52), ("whale", "Китовая акула", 2000, 9000, 1860, 8, 0.15, 60),
 ]
+_FISH_RAW.sort(key=lambda sp: sp[5])
 FISH_SPECIES = [r + ("fish", "🐟") for r in _FISH_RAW] + [r + ("shark", "🦈") for r in _SHARK_RAW]
 FISH_BY_ID = {f[0]: f for f in FISH_SPECIES}
 
@@ -5731,6 +5826,7 @@ def fish_cast(uid: int):
     else:
         db.execute("UPDATE fish_dex SET caught=caught+1, best_kg=MAX(best_kg,?), best_cm=MAX(best_cm,?) WHERE user_id=? AND species=?",
                    (kg, cm, uid, sp[0]))
+    task_tick(uid, "fish")
     db.commit()
     personal = (not new_species) and kg > dex["best_kg"]
     name = fish_species_name(sp)
@@ -5796,7 +5892,7 @@ def fish_view(uid: int, notice: str = "", page: str = "menu"):
     rod = next(r for r in FISH_RODS if r[0] == fu["rod"])
     bait = FISH_BAIT_BY_ID[fu["bait"]]
     n, total = fish_sack(uid)
-    lines = ["🎣 <b>РЫБАЛКА</b>"]
+    lines = ["🎣 <b>Подлёдная рыбалка</b> ❄️" if winter() else "🎣 <b>Рыбалка</b>"]
     if notice:
         lines += ["", notice]
     if page == "menu":
@@ -5836,7 +5932,7 @@ def fish_view(uid: int, notice: str = "", page: str = "menu"):
         keys.append([("⬅️ Рыбалка", f"fs:{uid}:menu")])
     else:  # dex
         dex = {r["species"]: r for r in db.execute("SELECT * FROM fish_dex WHERE user_id=?", (uid,)).fetchall()}
-        lines += ["", f"Открыто видов: <b>{len(dex)}/{len(FISH_SPECIES)}</b> (рыб {sum(1 for k in dex if FISH_BY_ID[k][8] == 'fish')}/30, акул {sum(1 for k in dex if FISH_BY_ID[k][8] == 'shark')}/10)", ""]
+        lines += ["", f"Открыто видов: <b>{len(dex)}/{len(FISH_SPECIES)}</b> (рыб {sum(1 for k in dex if FISH_BY_ID[k][8] == 'fish')}/{len(_FISH_RAW)}, акул {sum(1 for k in dex if FISH_BY_ID[k][8] == 'shark')}/{len(_SHARK_RAW)})", ""]
         for sp in FISH_SPECIES:
             d = dex.get(sp[0])
             if d:
@@ -6027,7 +6123,146 @@ async def cmd_rp(m: Message, args: list, u: sqlite3.Row):
     await m.reply("\n".join(lines))
 
 
+def game_day():
+    """Календарь события и заданий по иркутскому времени."""
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600))
+
+
+def winter(day=None):
+    date = (day or game_day())[5:]
+    return date >= "12-01" or date <= "01-15"
+
+
+TASKS = {
+    "work": ("💼 Отработать смену", 1),
+    "mine": ("⛏ Добыть руду", 3),
+    "fish": ("🎣 Поймать рыбу", 1),
+}
+
+
+def task_progress(uid, day):
+    return dict(db.execute("SELECT task, amount FROM daily_tasks WHERE user_id=? AND day=?", (uid, day)))
+
+
+def task_tick(uid, task):
+    # Вызывается до commit успешного игрового действия.
+    if uid == AI_UID:
+        return
+    db.execute("""
+        INSERT INTO daily_tasks(user_id,task,day,amount) VALUES(?,?,?,1)
+        ON CONFLICT(user_id,task) DO UPDATE SET day=excluded.day,
+        amount=CASE WHEN day=excluded.day THEN MIN(amount+1,?) ELSE 1 END
+    """, (uid, task, game_day(), TASKS[task][1]))
+
+
+def tasks_view(u, notice=""):
+    uid, day = u["id"], game_day()
+    progress = task_progress(uid, day)
+    lines = ["🎄 <b>Ёлка желаний</b> · до 15 января включительно" if winter(day) else "📋 <b>Задания дня</b>"]
+    if notice:
+        lines.extend(["", notice])
+    lines += ["", "Выполните три задания и откройте бесплатный кейс.", ""]
+    rows = []
+    for key, (title, goal) in TASKS.items():
+        n = progress.get(key, 0)
+        lines.append(f"{'✅' if n >= goal else '▫️'} {title} · {n}/{goal}")
+        if n < goal:
+            rows.append([(title, f"nav:{uid}:{key}")])
+    case = "winter" if winter(day) else "basic"
+    if progress.get("claimed"):
+        lines.append("\n🎁 Сегодняшний подарок получен!")
+    elif not rows:
+        rows.append([("🎁 Открыть бесплатно", f"daily:{uid}:{day}")])
+    lines += ["", f"Приз · {CASES[case][0]}", "Обновление в 00:00 по Иркутску."]
+    if winter(day):
+        lines += ["", "🎄 Ёлочный базар можно купить до 15 января. Доход останется круглый год."]
+        rows.append([("🏪 Базар", f"biz:{uid}:shop:0"), ("🎁 Кейсы", f"nav:{uid}:cases")])
+    return "\n".join(lines), kbd(rows + nav_rows(uid))
+
+
+@command("daily", "задания", "ёлка", "елка", "нг", "winter")
+async def cmd_tasks(m, args, u):
+    text, markup = tasks_view(u)
+    await m.reply(text, reply_markup=markup)
+
+
+async def cb_daily(c, p):
+    uid = int(p[0])
+    if not await owner_check(c, uid):
+        return
+    day = p[1]
+    ok, note = open_case(uid, "winter" if winter(day) else "basic", gift_day=day)
+    text, markup = tasks_view(get_user(uid, c.from_user.full_name), note if ok else "")
+    await safe_edit(c.message, text, markup)
+    await safe_answer(c, None if ok else note, not ok)
+
+
+def arcade_view(u, notice=""):
+    uid = u["id"]
+    row = db.execute("SELECT best FROM arcade WHERE user_id=?", (uid,)).fetchone()
+    text = ("🕹 <b>Аркада</b> · без ставок\n"
+            "Решайте примеры или считайте предметы. Ошибка сбрасывает серию.\n"
+            f"🏆 Личный рекорд · {row['best'] if row else 0}")
+    if notice:
+        text += "\n\n" + notice
+    return text, kbd([[("🧮 Счёт", f"arc:{uid}:math"), ("👀 Найди", f"arc:{uid}:count")],
+                      [("🎮 Все игры", f"nav:{uid}:games")]] + nav_rows(uid))
+
+
+def arcade_round(uid, mode):
+    token = secrets.token_hex(5)
+    if mode == "math":
+        a, b, d = random.randint(2, 12), random.randint(2, 12), random.randint(1, 15)
+        question, answer = f"🧮 <b>{a} × {b} + {d} = ?</b>", a*b+d
+    else:
+        icons = "🎄🎁🎅⛄" if winter() else "🍎🍒🍓🍅"
+        target = random.choice(icons)
+        items = [random.choice(icons) for _ in range(24)]
+        answer = items.count(target)
+        question = f"👀 <b>Сколько {target} на поле?</b>\n\n" + "\n".join("".join(row) for row in chunk(items, 6))
+    choices = random.sample([x for x in range(max(0, answer-4), answer+5) if x != answer], 3) + [answer]
+    random.shuffle(choices)
+    with db:
+        db.execute("""INSERT INTO arcade(user_id,token,answer,mode) VALUES(?,?,?,?)
+                      ON CONFLICT(user_id) DO UPDATE SET token=excluded.token,
+                      answer=excluded.answer,mode=excluded.mode""", (uid, token, answer, mode))
+    buttons = [(str(x), f"arc:{uid}:pick:{token}:{x}") for x in choices]
+    return question, kbd([buttons, [("⬅️ Аркада", f"nav:{uid}:arcade")]])
+
+
+@command("arcade", "аркада", "развлечения")
+async def cmd_arcade(m, args, u):
+    text, markup = arcade_view(u)
+    await m.reply(text, reply_markup=markup)
+
+
+async def cb_arcade(c, p):
+    uid, mode = int(p[0]), p[1]
+    if not await owner_check(c, uid):
+        return
+    notice = ""
+    if mode == "pick":
+        with db:
+            row = db.execute("SELECT * FROM arcade WHERE user_id=? AND token=? AND token!=''", (uid, p[2])).fetchone()
+            if row:
+                mode = row["mode"]
+                correct = int(p[3]) == row["answer"]
+                streak = row["streak"] + 1 if correct else 0
+                db.execute("UPDATE arcade SET token='',streak=?,best=MAX(best,?) WHERE user_id=?", (streak, streak, uid))
+                db.execute("UPDATE users SET games=games+1 WHERE id=?", (uid,))
+                notice = f"✅ Верно! Серия · {streak}" if correct else f"Ответ · {row['answer']}. Начните новую серию!"
+        if not row:
+            return await safe_answer(c, "Этот раунд завершён. Откройте /arcade.")
+    if mode not in ("math", "count"):
+        return await safe_answer(c)
+    text, markup = arcade_round(uid, mode)
+    await safe_edit(c.message, (notice + "\n\n" if notice else "") + text, markup)
+    await safe_answer(c)
+
+
 VIEWS = {
+    "daily": tasks_view,
+    "arcade": arcade_view,
     "profile": profile_view,
     "earn": earn_view,
     "store": store_view,
@@ -6063,6 +6298,7 @@ async def cb_nav(c: CallbackQuery, p: list):
     bank_waiting.pop(uid, None)
     u = get_user(uid, c.from_user.full_name)
     note = None
+    bar_waiting.pop(uid, None)
     if where == "bonus":
         _, note = claim_bonus(u)
         where = "profile"
@@ -6390,6 +6626,8 @@ async def cb_biz(c: CallbackQuery, p: list):
         view = "shop"
         if biz is None or row is not None:
             note, alert = "Этот бизнес уже куплен", True
+        elif bid == "tree" and not winter():
+            note, alert = "Базар доступен с 1 декабря по 15 января", True
         elif not charge(uid, biz[2], "biz_buy"):
             note, alert = "Не хватает денег", True
         else:
@@ -7549,6 +7787,8 @@ async def cb_aibot(c: CallbackQuery, p: list):
 
 
 CALLBACKS = {
+    "daily": cb_daily,
+    "arc": cb_arcade,
     "nav": cb_nav,
     "cl": cb_clan,
     "help": cb_help,
@@ -7595,7 +7835,7 @@ async def on_callback(c: CallbackQuery):
         await handler(c, parts[1:])
     except Exception:
         logging.exception("Ошибка в кнопке %s", c.data)
-        await safe_answer(c, "Не удалось выполнить действие. Откройте шахту заново через меню и повторите.", True)
+        await safe_answer(c, "Не удалось выполнить действие. Откройте /menu и проверьте результат.", True)
 
 
 # ───────────────────────── Резервная копия базы ─────────────────────────
@@ -7903,6 +8143,10 @@ async def main() -> None:
         await bot.set_my_commands(
             [
                 BotCommand(command="balance", description="Профиль и главное меню"),
+                BotCommand(command="daily", description="Задания дня и бесплатный кейс"),
+                BotCommand(command="arcade", description="Аркада без ставок"),
+                BotCommand(command="fish", description="Рыбалка и коллекция"),
+                BotCommand(command="factory", description="Заказы фабрики"),
                 BotCommand(command="bonus", description="Ежедневный бонус"),
                 BotCommand(command="work", description="Работа с заданиями"),
                 BotCommand(command="mine", description="Шахта и рынок руды"),
