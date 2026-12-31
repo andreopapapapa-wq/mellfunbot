@@ -25,6 +25,48 @@ class GameTests(unittest.TestCase):
         b.init_db()
         self.u = b.get_user(123, "Игрок")
 
+    def test_quick_results(self):
+        for mode, outcomes in (("coin", [[1, -1], [-1, 1]]),
+                               ("rps", [[0, 1, -1], [-1, 0, 1], [1, -1, 0]])):
+            for pick, row in enumerate(outcomes):
+                for roll, result in enumerate(row):
+                    before = b.balance_of(123)
+                    token = b.quick_start(123, mode, 100)
+                    with patch.object(b.secrets, "randbelow", return_value=roll):
+                        self.assertEqual(b.quick_play(123, mode, token, pick)[0], 100)
+                        self.assertIsNone(b.quick_play(123, mode, token, pick)[0])
+                    self.assertEqual(b.balance_of(123), before + 100 * result)
+        self.assertEqual(b.get_user(123, "Игрок")["games"], 13)
+        b.init_db()
+        stats = b.db.execute("SELECT wins,losses,draws FROM quick_games WHERE mode='rps'").fetchone()
+        self.assertEqual(tuple(stats), (3, 3, 3))
+
+    def test_quick_buttons(self):
+        _, keys = b.quick_view(123, "coin", 100)
+        data = keys.inline_keyboard[0][0].callback_data.split(":")
+        before = b.balance_of(123)
+        with patch.object(b.secrets, "randbelow", return_value=1):
+            for uid in (999, 123, 123):
+                asyncio.run(b.CALLBACKS[data[0]](callback(uid), data[1:]))
+                self.assertEqual(b.balance_of(123), before if uid == 999 else before - 100)
+        token = b.quick_start(123, "coin", 100)
+        b.change_balance(123, -b.balance_of(123))
+        self.assertEqual(b.quick_play(123, "coin", token, 0)[0], 0)
+        self.assertEqual(b.balance_of(123), 0)
+
+    def test_quick_commands(self):
+        m = AsyncMock()
+        m.from_user = SimpleNamespace(id=123, full_name="Игрок", is_bot=False)
+        m.chat = SimpleNamespace(type="private", id=123)
+        with patch.object(b.secrets, "randbelow", return_value=0):
+            for m.text, expected in [("/coin 1к орел", 2000), ("/rps бумага 500", 2500),
+                                     ("/coin решка", 2500), ("/coin 0к орёл", 2500),
+                                     ("/coin 5к орёл", 2500)]:
+                asyncio.run(b.on_text(m))
+                self.assertEqual(b.balance_of(123), expected)
+        self.assertEqual(b.get_user(123, "Игрок")["games"], 3)
+        self.assertEqual(b.match_phrase("орёл или решка 1к"), ("coin", ["1к"]))
+
     def test_amounts(self):
         for text, value in [("0к", 0), ("0кк", 0), ("0,5К", 500), ("1.001k", 1001),
                             ("2кK", 2000000), ("1ккк", 10**9), ("1кккк", 10**12),

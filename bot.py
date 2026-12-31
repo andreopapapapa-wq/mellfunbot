@@ -188,6 +188,12 @@ SCHEMA = """
         user_id INTEGER NOT NULL, task TEXT NOT NULL, day TEXT NOT NULL,
         amount INTEGER NOT NULL, PRIMARY KEY(user_id,task)
     );
+    CREATE TABLE IF NOT EXISTS quick_games(
+        user_id INTEGER NOT NULL, mode TEXT NOT NULL, token TEXT NOT NULL, bet INTEGER NOT NULL,
+        wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0,
+        draws INTEGER NOT NULL DEFAULT 0, streak INTEGER NOT NULL DEFAULT 0,
+        best INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,mode)
+    );
     CREATE TABLE IF NOT EXISTS arcade(
         user_id INTEGER PRIMARY KEY, token TEXT NOT NULL, answer INTEGER NOT NULL,
         mode TEXT NOT NULL, streak INTEGER NOT NULL DEFAULT 0, best INTEGER NOT NULL DEFAULT 0
@@ -2585,6 +2591,7 @@ def help_text(key: str) -> str:
         return (
             "🎰 <b>ИГРЫ</b>\n\n🕹 /arcade — примеры и поиск предметов без ставок.\n"
             f"Минимальная ставка {MIN_BET}. Ставку можно писать так: 500, 2к, 1,5к, 1кк, 1ккк, 1кккк, все. Можно писать и k.\n\n"
+            "🪙 <code>/coin 1к орёл</code> · ✂️ <code>/rps 500 бумага</code>. Без суммы — тренировка.\n"
             "🎰 <code>/casino ставка</code> — слоты.\n"
             "🎡 <code>/roulette ставка красное|чёрное|0-36</code> — рулетка.\n"
             f"🎲 <code>/allin</code> — всё или ничего: шанс {int(ALLIN_WIN_CHANCE * 100)}%, выигрыш x2 (от {ALLIN_MIN_BALANCE} 💰).\n"
@@ -4422,16 +4429,155 @@ async def cmd_rob(m: Message, args: list, u: sqlite3.Row):
 # ───────────────────────── Игры: меню ─────────────────────────
 
 
+QUICK_GAMES = {
+    "coin": ("🪙 Орёл или решка", ("🦅 Орёл", "👑 Решка"), "монетка 1к орёл"),
+    "rps": ("✂️ Камень, ножницы, бумага", ("🪨 Камень", "✂️ Ножницы", "📄 Бумага"), "кнб 500 камень"),
+}
+
+
+def quick_ready(uid, bet):
+    if bet != 0 and not MIN_BET <= bet <= MAX_MONEY:
+        return f"Ставка от {fmt(MIN_BET)} до {fmt(MAX_MONEY)}."
+    balance = balance_of(uid)
+    if balance < bet:
+        return f"Не хватает монет. Баланс · {fmt(balance)}"
+    if balance + bet >= 2**63:
+        return "Слишком большая сумма для выплаты."
+    return ""
+
+
+def quick_start(uid, mode, bet):
+    token = secrets.token_hex(6)
+    with db:
+        db.execute("""INSERT INTO quick_games(user_id,mode,token,bet) VALUES(?,?,?,?)
+                      ON CONFLICT(user_id,mode) DO UPDATE SET token=excluded.token,bet=excluded.bet""",
+                   (uid, mode, token, bet))
+    return token
+
+
+def quick_view(uid, mode, bet=0, notice=""):
+    title, choices, example = QUICK_GAMES[mode]
+    token = quick_start(uid, mode, bet)
+    row = db.execute("SELECT * FROM quick_games WHERE user_id=? AND mode=?", (uid, mode)).fetchone()
+    lines = [f"<b>{title}</b>"]
+    if notice:
+        lines.extend(["", notice])
+    lines += ["", f"💰 Баланс · {fmt(balance_of(uid))}",
+              f"🏆 Побед {row['wins']} · поражений {row['losses']} · ничьих {row['draws']}",
+              f"🔥 Серия {row['streak']} · рекорд {row['best']}", "",
+              "Шансы 50/50. Выплата ×2." if mode == "coin" else "Победа ×2. При ничьей ставка остаётся у вас.",
+              f"Своя ставка · <code>{example}</code>", "",
+              f"Ваш ход · <b>{fmt(bet)} монет</b>" if bet else "Ваш ход · <b>без ставки</b>"]
+    prefix = f"qg:{uid}:{mode}"
+    rows = [[(label, f"{prefix}:play:{token}:{i}") for i, label in enumerate(choices)]]
+    rows += chunk([(fmt(value), f"{prefix}:bet:{value}") for value in BET_PRESETS], 3)
+    rows.append([("Без ставки", f"{prefix}:bet:0"), ("🎮 Игры", f"nav:{uid}:games")])
+    return "\n".join(lines), kbd(rows)
+
+
+def quick_play(uid, mode, token, pick):
+    title, choices, _ = QUICK_GAMES[mode]
+    if not 0 <= pick < len(choices):
+        return None, "Выберите ход из меню."
+    with db:
+        cur = db.execute("""UPDATE quick_games SET token='' WHERE user_id=? AND mode=?
+                            AND token=? AND token!=''""", (uid, mode, token))
+        if not cur.rowcount:
+            return None, "Этот раунд закрыт. Используйте последнее меню."
+        bet = db.execute("SELECT bet FROM quick_games WHERE user_id=? AND mode=?", (uid, mode)).fetchone()[0]
+        error = quick_ready(uid, bet)
+        if error:
+            return 0, error
+        rolled = secrets.randbelow(len(choices))
+        if mode == "coin":
+            result = 1 if pick == rolled else -1
+            detail = f"Выпало {choices[rolled]} · ваш выбор {choices[pick]}"
+        else:
+            result = (0, 1, -1)[(rolled - pick) % 3]
+            detail = f"Вы · {choices[pick]}\nБот · {choices[rolled]}"
+        delta = bet * result
+        db.execute("UPDATE users SET balance=balance+?,games=games+1 WHERE id=?", (delta, uid))
+        db.execute("""UPDATE quick_games SET wins=wins+?,losses=losses+?,draws=draws+?,
+                      best=MAX(best,streak+?),streak=CASE WHEN ?=-1 THEN 0 ELSE streak+? END
+                      WHERE user_id=? AND mode=?""",
+                   (result == 1, result == -1, result == 0, result == 1, result, result == 1, uid, mode))
+    if delta > 0:
+        record_try("win_big", uid, delta, title)
+    outcome = {1: "🎉 Победа", 0: "🤝 Ничья", -1: "💨 Проигрыш"}[result]
+    if delta:
+        outcome += f" · {'+' if delta > 0 else '−'}{fmt(abs(delta))} 💰"
+    return bet, f"{detail}\n<b>{outcome}</b>"
+
+
+async def quick_command(m, args, u, mode):
+    uid = u["id"]
+    _, choices, example = QUICK_GAMES[mode]
+    moves = [label.split()[1].lower().replace("ё", "е") for label in choices]
+    words = [arg.lower().replace("ё", "е") for arg in args]
+    pick = None
+    if words and words[0] in moves:
+        pick = moves.index(words.pop(0))
+    elif words and words[-1] in moves:
+        pick = moves.index(words.pop())
+    bet = parse_amount(words[0], u["balance"]) if words else 0
+    if len(words) > 1 or bet is None or (words and not bet):
+        return await m.reply(f"Пример · <code>{example}</code>. Для игры без ставки пропустите сумму.")
+    error = quick_ready(uid, bet)
+    if error:
+        return await m.reply(error)
+    note = ""
+    if pick is not None:
+        token = quick_start(uid, mode, bet)
+        _, note = quick_play(uid, mode, token, pick)
+    text, markup = quick_view(uid, mode, bet, note)
+    await m.reply(text, reply_markup=markup)
+
+
+@command("coin", "монетка", "монета")
+async def cmd_coin(m, args, u):
+    await quick_command(m, args, u, "coin")
+
+
+@command("rps", "кнб")
+async def cmd_rps(m, args, u):
+    await quick_command(m, args, u, "rps")
+
+
+async def cb_quick(c, p):
+    uid, mode, action = int(p[0]), p[1], p[2]
+    if not await owner_check(c, uid):
+        return
+    if mode not in QUICK_GAMES:
+        return await safe_answer(c)
+    note = ""
+    if action == "bet":
+        bet = int(p[3])
+        error = quick_ready(uid, bet)
+        if error:
+            return await safe_answer(c, error, True)
+    elif action == "play":
+        bet, note = quick_play(uid, mode, p[3], int(p[4]))
+        if bet is None:
+            return await safe_answer(c, note, True)
+    else:
+        return await safe_answer(c)
+    text, markup = quick_view(uid, mode, bet, note)
+    await safe_edit(c.message, text, markup)
+    await safe_answer(c)
+
+
 def games_view(u: sqlite3.Row):
     uid = u["id"]
     text = (
         f"🎮 <b>Игры</b>\n💰 Баланс: <b>{fmt(u['balance'])}</b>\n\n"
+        "🪙 Монетка и ✂️ камень, ножницы, бумага — бесплатно или со ставкой ×2\n"
         "🎰 Слоты — до x2 (пара x1.25, три в ряд x1.75, три семёрки x2)\n🎡 Рулетка — цвет x2 · точное число x36 через /roulette 100 7\n"
         f"🎲 Кубик — чётное/нечётное x{DICE_PAYOUT:g}\n"
         f"💥 Все или ничего — шанс {int(ALLIN_WIN_CHANCE * 100)}%, выигрыш x2\n"
         "⚔️ Дуэль — на ставку против другого игрока"
     )
     rows = [
+        [("🪙 Орёл или решка", f"qg:{uid}:coin:bet:0"), ("✂️ КНБ", f"qg:{uid}:rps:bet:0")],
         [("🎰 Слоты", f"g:{uid}:slots"), ("🎡 Рулетка", f"g:{uid}:roul")],
         [("🎲 Кубик", f"g:{uid}:dice"), ("💥 Все или ничего", f"g:{uid}:allin")],
         [("⚔️ Дуэль", f"g:{uid}:duel")],
@@ -5402,6 +5548,8 @@ async def cmd_sell_btc(m: Message, args: list, u: sqlite3.Row):
 
 # Фразы из нескольких слов → (команда, готовые аргументы). Работают, пока PLAIN_COMMANDS включён.
 PHRASES = {
+    "орёл или решка": ("coin", []), "орел или решка": ("coin", []),
+    "камень ножницы бумага": ("rps", []),
     "зал славы": ("hall", []), "продать рыбу": ("fish", ["sell"]), "закинуть удочку": ("fish", ["cast"]), "пойти на рыбалку": ("fish", []),
     "пригласить в клан": ("clan", ["invite"]), "создать клан": ("clan", ["create"]), "выйти из клана": ("clan", ["leave"]),
     "список кланов": ("clan", ["list"]), "предприятие клана": ("clan", ["biz"]), "бизнес клана": ("clan", ["biz"]), "улучшить клан": ("clan", ["upgrade"]), "журнал казны": ("clan", ["log"]),
@@ -6230,7 +6378,7 @@ def arcade_round(uid, mode):
     return question, kbd([buttons, [("⬅️ Аркада", f"nav:{uid}:arcade")]])
 
 
-@command("arcade", "аркада", "развлечения")
+@command("arcade", "аркада")
 async def cmd_arcade(m, args, u):
     text, markup = arcade_view(u)
     await m.reply(text, reply_markup=markup)
@@ -7787,6 +7935,7 @@ async def cb_aibot(c: CallbackQuery, p: list):
 
 
 CALLBACKS = {
+    "qg": cb_quick,
     "daily": cb_daily,
     "arc": cb_arcade,
     "nav": cb_nav,
@@ -8155,6 +8304,8 @@ async def main() -> None:
                 BotCommand(command="weapons", description="Оружие и ограбления"),
                 BotCommand(command="shop", description="Магазин"),
                 BotCommand(command="rob", description="Ограбить (ответом на сообщение)"),
+                BotCommand(command="coin", description="Орёл или решка"),
+                BotCommand(command="rps", description="Камень, ножницы, бумага"),
                 BotCommand(command="games", description="Меню игр"),
                 BotCommand(command="business", description="Бизнесы"),
                 BotCommand(command="bar", description="Бар: напитки и бармен"),
